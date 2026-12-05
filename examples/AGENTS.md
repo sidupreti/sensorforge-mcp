@@ -10,7 +10,8 @@ When asked to fit, shrink or deploy a model on a chip, use them in this order:
 4. `check_data(model_path, data_path)` and fix every problem it reports. Data is an `.npz` with `X` (the model's
    inputs, float32, one row per sample) and `y` (class indices), or a `.zip` of image folders, one per class.
 5. `optimize(model_path, data_path, chip, minimize="ram", accuracy_limit=1.0)`. It returns a run id at once.
-6. `wait_for_run(run_id)`, called again each time it says still running (quick runs take about 15 minutes).
+6. `wait_for_run(run_id)`, called again each time it says still running (quick runs take about 15 minutes, thorough
+   ones up to about 3 hours).
 7. On PASS, `download(run_id)`. On a refusal, report which limit to loosen instead of guessing.
 
 Rules:

@@ -3,6 +3,31 @@
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project uses [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+Planned as 0.1.1; not released (the version number and the PyPI release wait for approval).
+
+### Fixed
+
+- Run lengths: a thorough run takes up to about 3 hours (the service's thorough budget is 180 minutes), not "up to an
+  hour"; quick runs about 15 minutes; both plus any time waiting in line. A running thorough run's status no longer says
+  "up to an hour" after its first hour.
+- A thorough run's first result (the quick search it does first) is shown while the run goes on, and `stop_run` says that
+  stopping keeps it; `wait_for_run` waits until the service has recorded such a stop instead of reporting "stopped".
+- SRAM notes name the build the service measured on (a Cortex-M4 / M33 / M7 build with CMSIS-NN, or 32-bit RISC-V), as the
+  page does. Every result used to say "a 64-bit build: a 32-bit chip needs somewhat less", Cortex-M33 measurements on
+  the default chip included.
+- An SRAM figure the service could not measure is labelled an estimate; an NPU result's SRAM and flash are labelled as
+  Arm Vela's plan, not as TensorFlow Lite Micro measurements.
+- Zips the service takes are no longer refused before the upload: an `.onnx` with the `.onnx.data` weights file its
+  export wrote, and a firmware project whose model array is in a file not named `model_data.cc` (or written as 32-bit
+  words).
+- The model size limit is the service's (100 MB by default, and the service's own figure when it states it), not 50 MB.
+- `optimize` with a zip of images and a float model (every `.onnx`, a float `.tflite`) stops before the upload when
+  `image_scaling` is `auto`, and says which values to pass; the service used to end such a run "not supported".
+- `check_data` says that audio goes as an `.npz` of the model's input features when a zip holds audio files and no
+  images.
+
 ## [0.1.0] - 2026-11-24
 
 First release.

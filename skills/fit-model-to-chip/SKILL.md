@@ -9,7 +9,7 @@ Work through these steps with the SensorForge tools, and report the measured fig
 2. Call `check_fit` with the model. It says in seconds whether the model runs on the chip, and how much SRAM and flash it needs.
 3. If it doesn't fit, or they want it smaller, call `lossless`. It needs no data and keeps the outputs identical.
 4. If that isn't enough and they have data, call `check_data`, which runs locally and uploads nothing. Fix what it reports, then call `optimize` with the accuracy limit they choose.
-5. `optimize` returns a run id at once. Call `wait_for_run` until it has a result, which takes 5 to 60 minutes.
+5. `optimize` returns a run id at once. Call `wait_for_run` until it has a result: about 15 minutes for a quick run, up to about 3 hours for a thorough one, plus any time waiting in line. A thorough run shows a first result (its quick search) while it goes on; stopping it then keeps that result.
 6. Call `download` to unpack the result next to the model, and say which file to deploy.
 
 Before an upload, tell the user which files will go to the SensorForge service. Report a rejected or refused run with its reason and what the report suggests doing next. Don't describe a run as a success if it didn't shrink the model: give the before and after figures.

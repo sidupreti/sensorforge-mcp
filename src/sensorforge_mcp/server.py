@@ -28,7 +28,8 @@ a TensorFlow Lite Micro model (and its C sources) that needs less SRAM and flash
 Every figure is measured by running the file.
 
 Typical flow: list_chips -> check_fit (seconds) -> lossless (under a minute, no data, outputs identical) -> check_data
-(local) -> optimize (5-60 minutes, needs data) -> wait_for_run (call again while it says still running) -> download.
+(local) -> optimize (needs data; quick about 15 minutes, thorough up to about 3 hours, plus any time waiting in line) ->
+wait_for_run (call again while it says still running) -> download.
 Paths may be relative to the working directory or start with ~. Needs SENSORFORGE_API_KEY."""
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True)
@@ -136,15 +137,19 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         hint = f" Did you mean {', '.join(low[n] for n in near)}?" if near else ""
         raise ServiceError(f"Unknown chip {chip!r}.{hint} list_chips shows the chips: " + ", ".join(names) + ".")
 
-    async def preflight(kind, effort=None, runs=1):
-        """Before a large upload: the key works, and the plan has a run left today (the service may turn an upload
-        away only after it has started)."""
+    async def preflight(kind, effort=None, runs=1, model=None):
+        """Before a large upload: the key works, the plan has a run left today (the service may turn an upload away only
+        after it has started), and the model is within the service's own size limit when the service says it."""
         try:
             me = await svc.me()
         except ServiceError as e:
             if e.status in (401, 403):
                 raise
             return None
+        lim = (me.get("limits") or {}).get("model_mb") if isinstance(me.get("limits"), dict) else None
+        if model and isinstance(lim, (int, float)) and lim > 0 and os.path.getsize(model) > lim * 1024 * 1024:
+            raise ServiceError(f"{os.path.basename(model)} is {os.path.getsize(model) / 2**20:.1f} MB; the service takes models "
+                               f"up to {lim:g} MB.", 413)
         org = me.get("org") or {}
         if org.get("plan") == "pending":
             raise ServiceError("This account is waiting for approval and cannot run models yet; you will get an email when "
@@ -193,12 +198,12 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
                 delay = min(poll_s, delay * 1.5)
                 continue
             jobs = [last[i] for i in ids]
-            if all(j.get("status") in fmt.FINAL for j in jobs):
+            if all(fmt.is_final(j) for j in jobs):
                 await _progress(ctx, max_wait, max_wait, f"{label}: finished")
                 return jobs, True
             if el >= max_wait:
                 return jobs, False
-            j = next(j for j in jobs if j.get("status") not in fmt.FINAL)
+            j = next(j for j in jobs if not fmt.is_final(j))
             await _progress(ctx, round(el, 1), max_wait, f"{label}: {fmt.status_line(j)[8:]}")
             await anyio.sleep(min(delay, max(0.5, max_wait - el)))
             delay = min(poll_s, delay * 1.5)
@@ -341,7 +346,7 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         if len(names) > MAX_CHIPS:
             raise ServiceError(f"At most {MAX_CHIPS} chips per call (each is one run); pick the ones you are considering.")
         names = list(dict.fromkeys([await check_chip(c) for c in names]))
-        await preflight("fit", runs=len(names))
+        await preflight("fit", runs=len(names), model=model)
         ids = []
         for c in names:
             r = await upload("fit", c, model, ctx=ctx)
@@ -362,8 +367,7 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
                 pending.append(j)
         if rows:
             out.append(fmt.table(fmt.FIT_HEAD, rows))
-            rv = any(r.get("ram_build") == "rv32" for j in jobs for r in (j.get("summary") or {}).get("rows") or [])
-            out.append(fmt.SRAM_NOTE_RV if rv else fmt.SRAM_NOTE_64)
+            out += fmt.fit_notes([r for j in jobs for r in (j.get("summary") or {}).get("rows") or []])
         if notes:
             out.append("Notes:\n" + "\n".join(f"- {n}" for n in notes[:5]))
         out.append("Run ids: " + ", ".join(ids) + " (get_report for the full report).")
@@ -410,7 +414,7 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         about four minutes it returns the run id: then call wait_for_run and download."""
         model = files.check_model(model_path)
         chip = await check_chip(chip)
-        await preflight("lossless")
+        await preflight("lossless", model=model)
         r = await upload("lossless", chip, model, ctx=ctx)
         jobs, finished = await wait([r["id"]], FIT_WAIT_S, ctx, "lossless")
         j = jobs[0]
@@ -439,7 +443,8 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         accuracy_limit: Annotated[float, Field(ge=0.1, le=20, description="How many points of accuracy the result may lose "
                                                "against your model, on the test part of the data.")] = 1.0,
         effort: Annotated[Literal["quick", "thorough"], Field(description="'quick' (about 15 minutes) or 'thorough' (up "
-                                                              "to an hour; not on the trial).")] = "quick",
+                                                              "to about 3 hours; it runs the quick search first, so a first "
+                                                              "result is ready after about 15 minutes; not on the trial).")] = "quick",
         ram_kb: Annotated[float | None, Field(gt=0, le=100000, description="SRAM budget in KB (default: the chip's).")] = None,
         flash_kb: Annotated[float | None, Field(gt=0, le=100000, description="Flash budget in KB (default: the chip's).")] = None,
         output: Annotated[Literal["classes", "values"], Field(description="'classes' for class scores; 'values' for "
@@ -451,18 +456,23 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         ctx: Context = None,
     ) -> str:
         """Find the smallest model for the chip within your accuracy limit, retrained on your data. Runs on the service
-        for 5-60 minutes, so this returns right away with the run id and its place in the queue: then call
-        wait_for_run(run_id) (again while it says still running), and download(run_id) when it passes."""
+        for about 15 minutes (quick) or up to about 3 hours (thorough), plus any time waiting in line, so this returns
+        right away with the run id and its place in the queue: then call wait_for_run(run_id) (again while it says still
+        running), and download(run_id) when it passes."""
         model = files.check_model(model_path)
         data = files.check_data_file(data_path)
         chip = await check_chip(chip)
+        if image_scaling == "auto" and data.lower().endswith(".zip"):
+            need = await anyio.to_thread.run_sync(datacheck.scaling_needed, model, data)
+            if need:
+                raise ToolError("Not submitted (no run was used): " + need)
         if check_first:
             rep = await anyio.to_thread.run_sync(datacheck.check, model, data, output)
             if not rep.ok:
                 raise ToolError("Not submitted: the local data check found problems (no run was used).\n"
                                 + rep.text(os.path.basename(data), os.path.basename(model))
                                 + "\nFix them and call optimize again (check_first=False sends the data anyway).")
-        await preflight("optimize", effort)
+        await preflight("optimize", effort, model=model)
         fields = dict(minimize=minimize, max_drop=f"{accuracy_limit:g}", effort=effort, task="dense" if output == "values" else "auto",
                       ram_kb=f"{ram_kb:g}" if ram_kb else None, flash_kb=f"{flash_kb:g}" if flash_kb else None,
                       norm=NORM.get(image_scaling) if data.lower().endswith(".zip") else None)     # images only
@@ -474,7 +484,8 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
             f"{accuracy_limit:g} point{'s' if accuracy_limit != 1 else ''}, {effort} effort "
             f"({fmt.kb(size) if size < 2**20 else f'{size / 2**20:.1f} MB'} of data uploaded).",
             f"Status: {r.get('status', 'queued')}{', ' + fmt.ordinal(pos) + ' in line' if pos else ''}. "
-            f"{'Quick runs take about 15 minutes' if effort == 'quick' else 'Thorough runs take up to an hour'}.",
+            f"{'Quick runs take about 15 minutes' if effort == 'quick' else 'Thorough runs take up to about 3 hours, with a first result (the quick search) after about 15 minutes'}"
+            + (", once the runs ahead of it are done." if pos else "."),
             f"Next: wait_for_run(\"{r['id']}\"); call it again while it says still running. Then download(\"{r['id']}\")."])
 
     @mcp.tool(title="Run status", annotations=READ_ONLY, structured_output=False)
@@ -496,7 +507,8 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
     ) -> str:
         """Wait for a run to finish, checking about every 10 seconds and reporting progress. Returns the final result
         (verdict and before -> after figures), or 'still running, call again' when max_wait_s is up: then call
-        wait_for_run again. Optimize runs take 5-60 minutes, so expect several calls."""
+        wait_for_run again. Optimize runs take about 15 minutes (quick) or up to about 3 hours (thorough), so expect
+        several calls. A thorough run shows its first result (the quick search it does first) while it goes on."""
         jobs, finished = await wait([run_id], max_wait_s, ctx, "run")
         j = jobs[0]
         text = fmt.job_text(j, await targets())
@@ -549,12 +561,16 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
                                           open_world_hint=True), structured_output=False)
     @_tool_errors
     async def stop_run(run_id: Annotated[str, Field(description="The run id.")]) -> str:
-        """Stop a queued or running run, for example one sent with the wrong chip or data. A stopped run gives no
-        result; submit it again to rerun."""
+        """Stop a queued or running run, for example one sent with the wrong chip or data. A thorough run stopped after
+        its first result (the quick search it does first) keeps that result: wait_for_run shows it once the service has
+        recorded the stop. Any other stopped run gives no result; submit it again to rerun."""
         r = await svc.stop(run_id)
         j = await svc.job(run_id)
         if r.get("stopped"):
-            return f"Stopped run {run_id}."
+            if j.get("first_result"):
+                return (f"Stopped run {run_id}. Its first result (the quick search a thorough run does first) is kept: "
+                        f"wait_for_run(\"{run_id}\") shows it once the service has recorded the stop.")
+            return f"Stopped run {run_id}. It gives no result; submit it again to rerun."
         return f"Run {run_id} was not stopped: it is {j.get('status')}" + (" (already finished)." if j.get("status") in fmt.FINAL else ".")
 
     @mcp.tool(title="Account and usage", annotations=READ_ONLY, structured_output=False)
@@ -657,7 +673,8 @@ def _prompt_text(model_path, chip, data_path):
    If that already fits with room to spare, stop and report.
 3. check_data(model_path, data_path): fix every problem it lists before going on.
 4. optimize(model_path, data_path, chip, minimize="ram" or "flash", accuracy_limit=1.0): it returns a run id.
-5. wait_for_run(run_id): call it again each time it says still running (quick runs take about 15 minutes).
+5. wait_for_run(run_id): call it again each time it says still running (quick runs take about 15 minutes, thorough
+   ones up to about 3 hours).
 6. On PASS, download(run_id); on a refusal, tell me which limit to loosen.
 Finish with a short table: SRAM, flash and accuracy before and after, the files written, and how to build them in."""
 

@@ -260,10 +260,17 @@ def read_model(path: str) -> ModelInfo:
             cc = [n for n in names if os.path.basename(n) == "model_data.cc"]
             if cc:
                 return read_tflite_bytes(_c_array(z.read(cc[0])))
+            # a firmware project whose array is in a file of another name, or written as 32-bit words (as the service reads it)
+            from . import carray
+            for n in sorted((n for n in names if n.lower().endswith(carray.C_EXT)),
+                            key=lambda n: ("model" not in os.path.basename(n).lower(), n)):
+                data = carray.tflite_in(z.read(n).decode("utf-8", "replace"))
+                if data is not None:
+                    return read_tflite_bytes(data)
             onx = [n for n in names if n.lower().endswith(".onnx")]
             if onx:
                 return read_onnx_bytes(z.read(onx[0]))
-        raise ModelReadError("the zip holds no .tflite model (or a firmware export's model_data.cc)")
+        raise ModelReadError("the zip holds no model: a .tflite, a firmware project's C array of one, or an .onnx")
     with open(path, "rb") as f:
         buf = f.read()
     if low.endswith(".onnx"):

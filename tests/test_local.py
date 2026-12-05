@@ -205,7 +205,7 @@ def test_check_model_and_data_files(tmp_path):
     z = tmp_path / "fw.zip"
     with zipfile.ZipFile(z, "w") as f:
         f.writestr("fw/readme.txt", "no model")
-    with pytest.raises(ServiceError, match="holds no .tflite"):
+    with pytest.raises(ServiceError, match="holds no model"):
         files.check_model(str(z))
     with zipfile.ZipFile(z, "w") as f:
         f.writestr("fw/model.tflite", "x")
@@ -304,7 +304,7 @@ def test_error_sentences():
     assert "paid plans" in str(s.error(402, "Downloading ... is part of the paid plans")) and "plans on" in str(s.error(402, ""))
     assert str(s.error(403, "Only admins.")).startswith("Not allowed: Only admins.")
     assert "No such run" in str(s.error(404, "no such job", "run"))
-    assert "model 50 MB, data 500 MB" in str(s.error(413, "big"))
+    assert str(s.error(413, "m.onnx: larger than 100 MB")) == "Too large for the service: m.onnx: larger than 100 MB."
     assert ".tflite" in str(s.error(415, ""))
     assert "did not accept the input: unknown option." in str(s.error(422, "unknown option"))
     assert "account()" in str(s.error(429, "Today's runs are used."))

@@ -6,6 +6,17 @@ import time
 KIND = {"fit": "Check fit", "lossless": "Lossless", "optimize": "Optimize"}
 FINAL = ("done", "failed", "stopped", "unsupported", "refused")
 MAX_LINE = 400
+# how long a run usually takes once it starts (the service's time budgets: quick 15 minutes, thorough 180)
+USUAL = {"fit": "seconds", "lossless": "under a minute", "quick": "about 15 minutes", "thorough": "up to about 3 hours"}
+
+
+def is_final(j):
+    """The run has ended. A thorough run stopped after its first result is not ended until the service has recorded the stop:
+    it then ends "done", with that result (the service's runner.promote_quick_floor)."""
+    st = j.get("status")
+    if st == "stopped" and j.get("first_result") and not j.get("finished"):
+        return False
+    return st in FINAL
 
 
 def kb(b):
@@ -100,9 +111,9 @@ def status_line(j):
     if st == "running":
         # elapsed time against the usual length only: the service's own progress lines are its working notes
         el = time.time() - (j.get("started") or time.time())
-        usual = {"fit": "seconds", "lossless": "under a minute"}.get(j.get("kind")) or (
-            "up to an hour" if j.get("mode") == "thorough" else "about 15 minutes")
-        return f"Status: running for {duration(el)} ({KIND.get(j.get('kind'), 'this run').lower()} runs usually take {usual})."
+        usual = USUAL.get(j.get("kind")) or USUAL["thorough" if j.get("mode") == "thorough" else "quick"]
+        what = "thorough optimize" if j.get("kind") == "optimize" and j.get("mode") == "thorough" else KIND.get(j.get("kind"), "this run").lower()
+        return (f"Status: running for {duration(el)} ({what} runs usually take {usual})." + first_line(j))
     if st == "done":
         return f"Status: {'failed' if failed_verdict(j) else 'done'} in {duration((j.get('usage') or {}).get('wall_seconds'))}."
     if st == "failed":
@@ -112,8 +123,24 @@ def status_line(j):
     if st == "unsupported":
         return f"Status: not supported. {clip(j.get('error') or 'This model is not supported by this run yet.')}"
     if st == "stopped":
+        if not is_final(j):
+            return "Status: stopping; the first result is kept and is being recorded." + first_line(j)
         return "Status: stopped."
     return f"Status: {st}."
+
+
+def first_line(j):
+    """A thorough run's first result (the quick search it does first) while its own search goes on, else ""."""
+    f = j.get("first_result")
+    if not isinstance(f, dict) or not f.get("verdict"):
+        return ""
+    npu = f.get("memory_basis") == "vela"
+    mem = ", ".join(x for x in [
+        f"{'NPU SRAM' if npu else 'SRAM'} {kb(f.get('ram_before'))} -> {kb(f.get('ram_after'))}" if f.get("ram_after") is not None else "",
+        f"{'model array' if npu else 'flash'} {kb(f.get('flash_before'))} -> {kb(f.get('flash_after'))}" if f.get("flash_after") is not None else ""] if x)
+    tail = (" The thorough search goes on and the better of the two ships; stop_run now keeps this one."
+            if j.get("status") == "running" else "")
+    return f" First result (the quick search a thorough run does first): {clip(f['verdict'], 120)}{'; ' + mem if mem else ''}.{tail}"
 
 
 def _budget(t, key):
@@ -132,8 +159,48 @@ def fit_rows(j, targets=None):
 
 
 FIT_HEAD = ["Chip", "Verdict", "SRAM / budget", "Flash / budget", "SRAM after lossless"]
+# what an SRAM figure is, from the build the service measured it on (summary ram_build / ram_core, as the page says it). 0.1.1: every
+# figure read "a 64-bit build: a 32-bit chip needs somewhat less", Cortex-M33 measurements on the default chip included
 SRAM_NOTE_64 = "SRAM is the tensor arena, measured by running the model under TensorFlow Lite Micro (a 64-bit build: a 32-bit chip needs somewhat less)."
-SRAM_NOTE_RV = "SRAM measured on TensorFlow Lite Micro built for a 32-bit RISC-V core."
+SRAM_NOTE_RV = "SRAM measured on TensorFlow Lite Micro built for a 32-bit RISC-V core (RV32IMAFD, run under QEMU)."
+SRAM_NOTE_CORE = "SRAM is the tensor arena, measured on TensorFlow Lite Micro built for a {core} core (CMSIS-NN kernels, run under QEMU)."
+SRAM_NOTE_C = ("SRAM and flash after are the C++ with no interpreter's, measured on its build for a {core} core, run under QEMU. The "
+               ".tflite in the download needs more SRAM under TensorFlow Lite Micro: get_report says how much.")
+SRAM_NOTE_EST = ("SRAM is an estimate: TensorFlow Lite Micro did not run every file, so a tensor arena was not measured (the notes "
+                 "or get_report say which).")
+SRAM_NOTE_VELA = ("SRAM and flash are the NPU's as Arm Vela {vela}plans them{acc}: its SRAM arena and the compiled model array, not measured "
+                  "on a board.")
+
+
+def sram_note(s):
+    """The sentence saying what the SRAM figures of a summary (or a Check fit row) are."""
+    b, core = str(s.get("ram_build") or ""), s.get("ram_core")
+    if s.get("memory_basis") == "vela":
+        n = s.get("npu") or {}
+        acc = (f" for {n['accelerator']}" + (f" ({n['system_config']}, memory mode {n.get('memory_mode')})" if n.get("system_config") else "")
+               if n.get("accelerator") else "")
+        return SRAM_NOTE_VELA.format(vela=f"{n['vela']} " if n.get("vela") else "", acc=acc)
+    if s.get("ram_measured") is False:
+        return SRAM_NOTE_EST
+    if b == "rv32_c":
+        return SRAM_NOTE_C.format(core="32-bit RISC-V")
+    if b.startswith("rv32"):
+        return SRAM_NOTE_RV
+    if core and b.endswith("_c"):
+        return SRAM_NOTE_C.format(core=core)
+    if core:
+        return SRAM_NOTE_CORE.format(core=core)
+    return SRAM_NOTE_64
+
+
+def fit_notes(rows):
+    """Check fit's SRAM notes: one per kind of build, naming the chips when the rows differ."""
+    by = {}
+    for r in rows:
+        by.setdefault(sram_note(r), []).append(str(r.get("target") or ""))
+    if len(by) == 1:
+        return list(by)
+    return [f"{', '.join(t for t in ts if t)}: {n}" for n, ts in by.items()]
 
 
 def result(j, targets=None, max_notes=3):
@@ -146,16 +213,20 @@ def result(j, targets=None, max_notes=3):
         rows = fit_rows(j, targets)
         if rows:
             out.append(table(FIT_HEAD, rows))
-            rv = any(r.get("ram_build") == "rv32" for r in s.get("rows") or [])
-            out.append(SRAM_NOTE_RV if rv else SRAM_NOTE_64)
+            out += fit_notes(s.get("rows") or [])
     else:
         out.append(f"Verdict: {v or 'no result'}")
         b, a = s.get("before") or {}, s.get("after") or {}
         vals = [b.get("ram"), a.get("ram"), b.get("flash"), a.get("flash"), b.get("accuracy"), a.get("accuracy")]
         if any(x is not None for x in vals):
             label = "Your file" if b.get("label") in (None, "your file") else "Before"
-            rows = [["SRAM (tensor arena)", kb(b.get("ram")), kb(a.get("ram")), change(b.get("ram"), a.get("ram"))],
-                    ["Flash (model file)", kb(b.get("flash")), kb(a.get("flash")), change(b.get("flash"), a.get("flash"))]]
+            vela = s.get("memory_basis") == "vela"
+            ram_l = ("NPU SRAM (Vela's arena)" if vela else
+                     "SRAM (tensor arena, estimate)" if s.get("ram_measured") is False else "SRAM (tensor arena)")
+            flash_l = ("Flash (Vela's model array)" if vela else
+                       "Flash (firmware: code + model)" if s.get("flash_basis") == "firmware" else "Flash (model file)")
+            rows = [[ram_l, kb(b.get("ram")), kb(a.get("ram")), change(b.get("ram"), a.get("ram"))],
+                    [flash_l, kb(b.get("flash")), kb(a.get("flash")), change(b.get("flash"), a.get("flash"))]]
             if j.get("kind") == "optimize":
                 name = {"dense": "Output fidelity", "multilabel": "Multi-label macro F1"}.get(s.get("task"), "Accuracy")
                 where = ", ".join(x for x in [s.get("accuracy_runtime"),
@@ -165,7 +236,7 @@ def result(j, targets=None, max_notes=3):
                     d = f"{(a['accuracy'] - b['accuracy']) * 100:+.2f} pts"
                 rows.append([name + (f" ({where})" if where else ""), pct(b.get("accuracy")), pct(a.get("accuracy")), d])
             out.append(table(["", label, "After", "Change"], rows))
-            out.append(SRAM_NOTE_RV if s.get("ram_build") == "rv32" else SRAM_NOTE_64)
+            out.append(sram_note(s))
     changes = [clip(c) for c in s.get("changes") or []]
     if changes:
         out.append("What changed:\n" + "\n".join(f"- {c}" for c in changes[:6]))
@@ -185,7 +256,7 @@ def next_step(j, downloaded=False):
     """One line saying what to do next."""
     k, st, o = j.get("kind"), j.get("status"), outcome(j)
     rid = j.get("id")
-    if st not in FINAL:
+    if not is_final(j):
         return f"Next: wait_for_run(\"{rid}\") until it finishes."
     if st in ("failed", "unsupported", "refused") or o == "failed":
         return "Next: read the reason above, fix the input, and submit again; get_report(\"%s\") may say more." % rid

@@ -1,0 +1,135 @@
+"""0.1.1 (unreleased): what the tools say matches what the service does. Run lengths, first results, which build an SRAM figure was measured
+on (and which figures are estimates), the zips and sizes the service takes, and the settings a float model's images need."""
+import os
+import re
+import struct
+import time
+import zipfile
+
+import pytest
+
+from sensorforge_mcp import datacheck, files, fmt
+from sensorforge_mcp.api import ServiceError
+from sensorforge_mcp.modelinfo import read_model
+
+HERE = os.path.dirname(__file__)
+INT8 = os.path.join(HERE, "data", "tiny_int8.tflite")
+FLOAT = os.path.join(HERE, "data", "tiny_float.tflite")
+ONNX = os.path.join(HERE, "data", "tiny.onnx")
+
+
+def _job(**kw):
+    j = dict(id="abc", kind="optimize", mode="quick", status="done", model="m.tflite", params=dict(target="nrf54l15"),
+             usage=dict(wall_seconds=60.0), summary={})
+    j.update(kw)
+    return j
+
+
+# ---------------------------------------------------------------- run lengths and first results (R030)
+
+def test_a_thorough_run_at_90_minutes_is_not_said_to_take_up_to_an_hour():
+    j = _job(status="running", mode="thorough", started=time.time() - 90 * 60)
+    t = fmt.status_line(j)
+    assert "up to an hour" not in t and "up to about 3 hours" in t and "1 h 30 min" in t, t
+    assert "about 15 minutes" in fmt.status_line(_job(status="running", mode="quick", started=time.time() - 60))
+
+
+def test_first_result_is_shown_and_a_stop_after_it_is_not_final_until_recorded():
+    f = dict(verdict="PASS", ram_before=24640, ram_after=14500, flash_before=47616, flash_after=14200)
+    run = _job(status="running", mode="thorough", started=time.time() - 1200, first_result=f)
+    t = fmt.status_line(run)
+    assert "First result (the quick search a thorough run does first): PASS; SRAM 24.1 KB -> 14.2 KB" in t, t
+    assert "stop_run now keeps this one" in t
+    stopping = dict(run, status="stopped", finished=None)
+    assert not fmt.is_final(stopping) and "being recorded" in fmt.status_line(stopping)
+    assert fmt.next_step(stopping).startswith("Next: wait_for_run")
+    assert fmt.is_final(dict(stopping, finished=time.time())) and fmt.is_final(dict(stopping, first_result=None))
+
+
+# ---------------------------------------------------------------- what an SRAM figure is (R039, R135)
+
+def _summary(**kw):
+    s = dict(verdict="PASS", before=dict(ram=24640, flash=47616, accuracy=0.93, label="your file"),
+             after=dict(ram=14500, flash=14200, accuracy=0.928), ram_measured=True, task="classification")
+    s.update(kw)
+    return s
+
+
+def test_cortex_m_measurements_are_not_called_a_64_bit_build():
+    t = fmt.result(_job(summary=_summary(ram_build="cm33", ram_core="Cortex-M33")))
+    assert "64-bit" not in t and "built for a Cortex-M33 core" in t, t
+    rows = [dict(target="nrf54l15", verdict="runs as is", arena_bytes=1, file_bytes=1, ram_build="cm33", ram_core="Cortex-M33"),
+            dict(target="riscv-512k", verdict="runs as is", arena_bytes=1, file_bytes=1, ram_build="rv32")]
+    t = fmt.result(_job(kind="fit", summary=dict(verdict="runs as is", rows=rows)))
+    assert "64-bit" not in t and "nrf54l15: SRAM is the tensor arena, measured on TensorFlow Lite Micro built for a Cortex-M33" in t
+    assert "riscv-512k: SRAM measured on TensorFlow Lite Micro built for a 32-bit RISC-V core" in t
+    assert "a 64-bit build" in fmt.result(_job(summary=_summary(ram_build=None)))      # a figure the service gives no build for
+
+
+def test_an_unmeasured_sram_figure_is_an_estimate_and_an_npu_figure_is_velas_plan():
+    t = fmt.result(_job(summary=_summary(ram_measured=False, ram_build="cm33", ram_core="Cortex-M33")))
+    assert "SRAM (tensor arena, estimate)" in t and "SRAM is an estimate" in t and "measured on TensorFlow" not in t, t
+    npu = dict(accelerator="ethos-u55-256", system_config="RA8P1", memory_mode="Sram_Only", vela="5.2.0")
+    t = fmt.result(_job(summary=_summary(memory_basis="vela", npu=npu)))
+    assert "NPU SRAM (Vela's arena)" in t and "Flash (Vela's model array)" in t and "not measured on a board" in t, t
+    assert "Arm Vela 5.2.0 plans them for ethos-u55-256 (RA8P1, memory mode Sram_Only)" in t
+
+
+# ---------------------------------------------------------------- the zips and sizes the service takes (R051, R061)
+
+def test_an_onnx_with_its_weights_file_and_a_renamed_c_array_are_taken(tmp_path):
+    z = tmp_path / "export.zip"
+    with zipfile.ZipFile(z, "w") as f:
+        f.write(ONNX, "export/model.onnx")
+        f.writestr("export/model.onnx.data", b"\0" * 64)
+    assert files.check_model(str(z)) == str(z)
+    with zipfile.ZipFile(z, "w") as f:
+        f.write(ONNX, "a.onnx")
+        f.write(ONNX, "b.onnx")
+    with pytest.raises(ServiceError, match="several .onnx models"):
+        files.check_model(str(z))
+    data = open(INT8, "rb").read()
+    pad = data + b"\0" * (-len(data) % 4)
+    words = struct.unpack(f"<{len(pad) // 4}I", pad)
+    fw = tmp_path / "fw.zip"
+    with zipfile.ZipFile(fw, "w") as f:
+        f.writestr("person_detection/person_detect_model_data.cc", "#define ALIGN 0x10\nalignas(16) const uint32_t g_model[] = {"
+                   + ", ".join(f"0x{w:08x}" for w in words) + "};\n")
+        f.writestr("person_detection/main.cc", "int main() { return 0; }\n")
+    assert files.check_model(str(fw)) == str(fw)
+    assert read_model(str(fw)).inputs[0].shape == [None, 49, 10, 1]
+
+
+def test_model_size_limit_is_the_services(tmp_path):
+    big = tmp_path / "big.tflite"
+    with open(big, "wb") as f:
+        f.write(b"\x1c\x00\x00\x00TFL3")
+        f.truncate(60 * 1024 * 1024)            # sparse
+    assert files.check_model(str(big)) == str(big)          # 0.1.0 refused anything over 50 MB; the service takes 100
+    with pytest.raises(ServiceError, match="up to 40 MB"):
+        files.check_model(str(big), 40 * 1024 * 1024)
+
+
+# ---------------------------------------------------------------- a float model's images need their scaling (R040, R078)
+
+def _images(tmp_path, names):
+    z = tmp_path / "d.zip"
+    with zipfile.ZipFile(z, "w") as f:
+        for n in names:
+            f.writestr(n, b"\xff\xd8\xff")
+    return str(z)
+
+
+def test_float_model_with_images_needs_image_scaling(tmp_path):
+    imgs = _images(tmp_path, [f"{c}/{i}.jpg" for c in "abcd" for i in range(3)])
+    for m in (ONNX, FLOAT):
+        need = datacheck.scaling_needed(m, imgs)
+        assert need and "image_scaling ('0..1', '-1..1' or 'imagenet')" in need, m
+    assert datacheck.scaling_needed(INT8, imgs) is None
+    assert any("image_scaling" in n for n in datacheck.check(FLOAT, imgs).notes)
+
+
+def test_a_zip_of_wav_folders_is_told_to_come_as_an_npz(tmp_path):
+    z = _images(tmp_path, [f"{c}/{i}.wav" for c in ("yes", "no") for i in range(3)])
+    r = datacheck.check(INT8, z)
+    assert not r.ok and "6 audio files" in r.problems[0] and ".npz" in r.problems[0], r.problems

@@ -152,11 +152,11 @@ async def test_size_checked_before_upload(service, project, tmp_path):
     big = project / "big.tflite"
     with open(big, "wb") as f:
         f.write(b"\x1c\x00\x00\x00TFL3")
-        f.truncate(50 * 1024 * 1024 + 1)          # sparse: no 50 MB written
+        f.truncate(100 * 1024 * 1024 + 1)         # sparse: no 100 MB written
     n = len(service.fake.uploads)
     async with client(service, tmp_path) as c:
         r, t = await call(c, "check_fit", {"model_path": str(big)})
-    assert r.is_error and "up to 50 MB" in t and len(service.fake.uploads) == n
+    assert r.is_error and "up to 100 MB" in t and len(service.fake.uploads) == n
 
 
 async def test_service_413_and_415_are_explained(service, project, tmp_path):
@@ -164,7 +164,7 @@ async def test_service_413_and_415_are_explained(service, project, tmp_path):
     try:
         async with client(service, tmp_path) as c:
             r, t = await call(c, "check_fit", {"model_path": str(project / "model.tflite"), "chips": ["nrf54l15"]})
-        assert r.is_error and "Too large" in t and "model 50 MB, data 500 MB" in t
+        assert r.is_error and "Too large" in t and "larger than 0 MB" in t
     finally:
         service.fake.max_model = 50 * 1024 * 1024
 
@@ -338,7 +338,7 @@ async def test_wait_for_run_says_call_again(service, project, tmp_path):
             r, t = await call(c, "wait_for_run", {"run_id": rid, "max_wait_s": 10})
             assert not r.is_error and "Still running" in t and "call wait_for_run" in t
             r, t = await call(c, "stop_run", {"run_id": rid})
-            assert t == f"Stopped run {rid}."
+            assert t == f"Stopped run {rid}. It gives no result; submit it again to rerun."
             r, t = await call(c, "stop_run", {"run_id": rid})
             assert "was not stopped" in t and "already finished" in t
             r, t = await call(c, "run_status", {"run_id": rid})
@@ -497,3 +497,41 @@ async def test_download_of_an_unknown_model_goes_to_the_working_folder(service, 
     async with Client(create_server(svc, RunBook(str(tmp_path / "other-home")), poll_s=0.05)) as c:
         r, t = await call(c, "download", {"run_id": rid})
     assert not r.is_error and (work / "sensorforge" / rid / "model_lossless.tflite").exists(), t
+
+
+# ---------------------------------------------------------------- 0.1.1 (unreleased)
+
+async def test_float_model_with_images_and_auto_scaling_is_not_uploaded(service, project, tmp_path):
+    z = project / "images.zip"
+    with zipfile.ZipFile(z, "w") as f:
+        for c in "abcde":
+            for i in range(25):
+                f.writestr(f"images/{c}/{i}.jpg", b"\xff\xd8\xff")
+    onnx = project / "model.onnx"
+    shutil.copy(os.path.join(HERE, "data", "tiny.onnx"), onnx)
+    n = len(service.fake.uploads)
+    async with client(service, tmp_path) as c:
+        r, t = await call(c, "optimize", {"model_path": str(onnx), "data_path": str(z), "chip": "nrf54l15"})
+    assert r.is_error and "Not submitted (no run was used)" in t and "image_scaling" in t, t
+    assert len(service.fake.uploads) == n
+
+
+async def test_the_services_own_size_limit_is_checked_before_the_upload(service, project, tmp_path):
+    service.fake.limits = dict(model_mb=0.001, data_mb=500)
+    n = len(service.fake.uploads)
+    try:
+        async with client(service, tmp_path) as c:
+            r, t = await call(c, "check_fit", {"model_path": str(project / "model.tflite"), "chips": ["nrf54l15"]})
+        assert r.is_error and "the service takes models up to 0.001 MB" in t and len(service.fake.uploads) == n, t
+    finally:
+        service.fake.limits = None
+
+
+async def test_optimize_says_how_long_a_thorough_run_takes(service, project, tmp_path):
+    async with client(service, tmp_path) as c:
+        r, t = await call(c, "optimize", {"model_path": str(project / "model.tflite"), "data_path": str(project / "data.npz"),
+                                          "chip": "nrf54l15", "effort": "thorough"})
+        tools = {x.name: x for x in (await c.list_tools()).tools}
+        blob = " ".join(x.description + str(x.input_schema) for x in tools.values()) + (c.instructions or "")
+    assert not r.is_error and "up to about 3 hours" in t and "up to an hour" not in t, t
+    assert "up to an hour" not in blob and "5-60 minutes" not in blob and "5–60" not in blob

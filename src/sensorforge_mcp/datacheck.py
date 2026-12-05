@@ -18,6 +18,11 @@ import numpy as np
 from .modelinfo import ModelInfo, ModelReadError, read_model
 
 IMAGE_EXT = (".jpg", ".jpeg", ".png", ".bmp", ".ppm", ".pgm", ".webp")
+AUDIO_EXT = (".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aif", ".aiff", ".opus")
+# a float model's file does not say how its pixels were scaled in training (an int8 .tflite's input quantization does): the service
+# needs the setting for image folders, and refuses the run without it
+SCALING_NEEDED = ("The model takes float pixels and its file does not say how they were scaled in training: pass image_scaling "
+                  "('0..1', '-1..1' or 'imagenet'), whichever the model was trained with, to optimize.")
 CODE_EXT = (".pt", ".pth", ".pkl", ".pickle", ".joblib", ".h5", ".hdf5", ".keras", ".pb", ".pbtxt", ".so", ".dylib", ".dll")
 SCAN_BYTES = 256 << 20          # how much of X is read for the value checks (NaN, range)
 MAX_ZIP_FILES = 200_000
@@ -369,6 +374,14 @@ def check_image_zip(path, m: ModelInfo, output="classes") -> DataReport:
     imgs = [p for p in parts if p[-1].lower().endswith(IMAGE_EXT)]
     other = [p for p in parts if not p[-1].lower().endswith(IMAGE_EXT)]
     if not imgs:
+        aud = [p for p in other if p[-1].lower().endswith(AUDIO_EXT)]
+        if aud:
+            # 0.1.1: the service read such a zip as images and said "no readable training images" (it now says this too)
+            rep.problems.append(f"The zip holds {len(aud):,} audio files and no images: a zip of folders is read as images. Audio "
+                                "goes as an .npz of the model's input features: X, what your front end computes from each clip "
+                                "(MFCCs or a spectrogram, float32, one row per sample in the model's input shape), and y, each "
+                                "clip's class index in the model's output order.")
+            return rep
         rep.problems.append("The zip holds no images (.jpg, .jpeg or .png). For images: a .zip of folders, one per class. "
                             "For anything else use an .npz with X and y.")
         return rep
@@ -429,12 +442,28 @@ def check_image_zip(path, m: ModelInfo, output="classes") -> DataReport:
         if len(s) != 4 or chans not in (1, 3):
             rep.warnings.append(f"The model's input {_shape(s)} does not look like an image (N, H, W, C with 1 or 3 channels): "
                                 "an image zip fits image models; other models take an .npz.")
-        if m.format == "onnx" or (main_in.dtype.startswith("float")):
-            rep.notes.append("If the model expects pixels scaled a particular way, set image_scaling ('0..1', '-1..1' or "
-                             "'imagenet'); an int8 .tflite carries its own.")
+        if _float_pixels(m):
+            rep.notes.append(SCALING_NEEDED)
     if other:
         rep.notes.append(f"{len(other)} files that are not images are ignored.")
     return rep
+
+
+def _float_pixels(m: ModelInfo):
+    """True for a model whose file does not carry its input pixels' scaling: every ONNX file, and a .tflite with a float input."""
+    return bool(m.inputs) and (m.format == "onnx" or m.inputs[0].dtype.startswith("float"))
+
+
+def scaling_needed(model_path, data_path):
+    """The reason optimize cannot go without image_scaling for this model and data, or None: a float model with a zip of images.
+    0.1.1 (the service's R040): such a run ended "not supported" on the service with a garbled sentence."""
+    try:
+        m = read_model(model_path)
+        with zipfile.ZipFile(data_path) as z:
+            has_images = any(n.lower().endswith(IMAGE_EXT) and not os.path.basename(n).startswith("._") for n in z.namelist())
+    except (ModelReadError, OSError, zipfile.BadZipFile):
+        return None                 # what cannot be read here is said by check_data or the service
+    return SCALING_NEEDED if has_images and _float_pixels(m) else None
 
 
 def _unsafe_entries(infos):

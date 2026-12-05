@@ -5,6 +5,7 @@ import os
 import stat
 import zipfile
 
+from . import carray
 from .api import MAX_DATA_BYTES, MAX_MODEL_BYTES, ServiceError
 
 MODEL_EXT = (".tflite", ".onnx", ".zip")
@@ -32,8 +33,10 @@ def _mb(n):
     return f"{n / (1024 * 1024):.1f} MB"
 
 
-def check_model(path: str) -> str:
-    """The model's absolute path once it is a file the service takes; otherwise a ServiceError saying what to do."""
+def check_model(path: str, max_bytes: int | None = None) -> str:
+    """The model's absolute path once it is a file the service takes; otherwise a ServiceError saying what to do. max_bytes: the
+    service's own limit when it said it (/api/me limits), else MAX_MODEL_BYTES."""
+    max_bytes = max_bytes or MAX_MODEL_BYTES
     p = resolve(path)
     low = p.lower().rstrip("/")
     if os.path.isdir(p):
@@ -51,15 +54,15 @@ def check_model(path: str) -> str:
     n = os.path.getsize(p)
     if n == 0:
         raise ServiceError(f"{p} is empty.")
-    if n > MAX_MODEL_BYTES:
-        raise ServiceError(f"{os.path.basename(p)} is {_mb(n)}; the service takes models up to 50 MB.")
+    if n > max_bytes:
+        raise ServiceError(f"{os.path.basename(p)} is {_mb(n)}; the service takes models up to {max_bytes // (1024 * 1024)} MB.")
     with open(p, "rb") as f:
         head = f.read(8)
     if low.endswith(".tflite") and head[4:8] != b"TFL3":
         raise ServiceError(f"{os.path.basename(p)} is not a TensorFlow Lite file (no TFL3 identifier). Export it again with "
                            "the TensorFlow Lite converter.")
     if low.endswith(".zip"):
-        _check_zip(p, 4 * MAX_MODEL_BYTES, need_model=True)
+        _check_zip(p, 4 * max_bytes, need_model=True)
     return p
 
 
@@ -108,8 +111,30 @@ def _check_zip(p, max_bytes, need_model=False):
         names.append(n)
     if total > max_bytes:
         raise ServiceError(f"{os.path.basename(p)} unpacks to {_mb(total)}; the service unpacks up to {_mb(max_bytes)}.")
-    if need_model and not any(n.endswith(".tflite") or os.path.basename(n) == "model_data.cc" for n in names):
-        raise ServiceError(f"{os.path.basename(p)} holds no .tflite model (or a firmware export's model_data.cc).")
+    if need_model:
+        _zip_model(p, names)
+
+
+def _zip_model(p, names):
+    """What the service reads as the model of a zip (service/runner.prepare_inputs): a .tflite, a firmware project's C array of one
+    (in any .cc / .c / .h file), or one .onnx with the weights file its export wrote beside it. 0.1.1: an .onnx + .onnx.data
+    zip and a firmware project whose array is not in model_data.cc were refused here, though the service takes both."""
+    if any(n.lower().endswith(".tflite") or os.path.basename(n) == "model_data.cc" for n in names):
+        return
+    srcs = sorted((n for n in names if n.lower().endswith(carray.C_EXT)), key=lambda n: ("model" not in os.path.basename(n).lower(), n))
+    if srcs:
+        with zipfile.ZipFile(p) as z:
+            for n in srcs:
+                info = z.getinfo(n)
+                if info.file_size <= carray.MAX_TEXT_BYTES and carray.tflite_in(z.read(info).decode("utf-8", "replace")) is not None:
+                    return
+    onnx = [n for n in names if n.lower().endswith(".onnx")]
+    if len(onnx) > 1:
+        raise ServiceError(f"{os.path.basename(p)} holds several .onnx models ({', '.join(os.path.basename(n) for n in onnx[:4])}): "
+                           "one model per zip, with the weights file its export wrote beside it.")
+    if not onnx:
+        raise ServiceError(f"{os.path.basename(p)} holds no model: a .tflite, a firmware project whose .cc / .c / .h file holds the "
+                           "model as a C array, or an .onnx with the weights file its export wrote beside it.")
 
 
 # ------------------------------------------------------------ unpacking a download

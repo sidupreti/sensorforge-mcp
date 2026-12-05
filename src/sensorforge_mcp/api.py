@@ -18,7 +18,7 @@ DEFAULT_URL = "https://sensorforge.dev/optimize"
 KEYS_PAGE = "https://sensorforge.dev/optimize/app"
 KEY_HELP = f"Set SENSORFORGE_API_KEY: create a key on {KEYS_PAGE} (API keys)."
 PLANS_HELP = f"See the plans on {KEYS_PAGE}."
-MAX_MODEL_BYTES = 50 * 1024 * 1024
+MAX_MODEL_BYTES = 100 * 1024 * 1024      # the service's default since 2026-12-02; /api/me's limits, when it sends them, win
 MAX_DATA_BYTES = 500 * 1024 * 1024
 MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
 CLIENT = f"sensorforge-mcp/{__version__}"
@@ -154,8 +154,7 @@ class Service:
                    "download": "This run produced no file to download (only a PASS gives a model; see run_status)."
                    }.get(what, f"Not found: {dd or 'no such item.'}")
         elif status == 413:
-            msg = (f"Too large for the service: {dd or 'the upload is over the limit.'} Limits: model 50 MB, data 500 MB "
-                   "(data zips up to 2,000 MB unpacked).")
+            msg = f"Too large for the service: {dd or 'the upload is over its size limit.'}"      # (the service's detail names the limit)
         elif status == 415:
             msg = dd or "Wrong file type: upload a .tflite or .onnx model (or a .zip of a firmware export) and .npz or .zip data."
         elif status == 422:

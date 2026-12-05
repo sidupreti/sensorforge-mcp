@@ -38,6 +38,7 @@ class Fake:
         self.calls = []              # (method, path, headers)
         self.uploads = []            # what each POST /api/jobs carried
         self.max_model = 50 * 1024 * 1024
+        self.limits = None               # what /api/me says of the upload limits (the service sends them since 12-05)
         self.slow_polls = 4
         self.flaky = 0                   # the next n run-status calls answer 503 (a deploy in progress)
         self.trial_runs_left = 7
@@ -96,6 +97,8 @@ class Fake:
         caps = dict(runs=20, optimize=10, thorough=2)
         used = dict(runs=20, optimize=10, thorough=0) if key == "sfk_capped" else dict(runs=3, optimize=1, thorough=0)
         d["day"] = dict(**used, caps=caps, next_free_at=time.time() + 3600 if key == "sfk_capped" else None)
+        if self.limits:
+            d["limits"] = self.limits
         return JSONResponse(d)
 
     async def jobs_route(self, request):

@@ -86,13 +86,13 @@ project so any agent knows the flow.
 | `check_fit` | Does the model run on a chip, and in how much SRAM and flash? Seconds; no data. |
 | `lossless` | Less SRAM and flash, outputs bit-identical to yours; no data. Waits, downloads and unpacks. |
 | `check_data` | Checks your data file against the model, locally. Nothing is uploaded. |
-| `optimize` | The smallest model within your accuracy limit, retrained on your data. Returns a run id at once (5–60 min). |
+| `optimize` | The smallest model within your accuracy limit, retrained on your data. Returns a run id at once (quick about 15 min, thorough up to about 3 h). |
 | `wait_for_run` | Waits for a run (up to 10 minutes per call) and returns the result; call again while it says still running. |
 | `run_status` | A run's state now: place in the queue, running, or the verdict with before → after figures. |
 | `download` | Unpacks a finished run into `<model folder>/sensorforge/<run id>/` and says what each file is for. |
 | `get_report` | The run's full report (markdown). |
 | `list_runs` | Your recent runs. |
-| `stop_run` | Stops a queued or running run. |
+| `stop_run` | Stops a queued or running run. A thorough run stopped after its first result (its quick search) keeps that result. |
 | `account` | Your plan, this month's usage, and the runs left today. |
 
 What a download holds:
@@ -107,7 +107,8 @@ What a download holds:
 
 **Images**: a `.zip` of folders, one per class, holding JPEG or PNG files (`person/`, `no_person/`, ...). Folder names
 in alphabetical order map to the model's outputs 0, 1, 2, ... To fix the test set yourself, put `train/` and `test/`
-folders in the zip, each with the class folders.
+folders in the zip, each with the class folders. A float model (every `.onnx`, a `.tflite` with a float input) does not say
+how its pixels were scaled in training: pass `image_scaling` (`0..1`, `-1..1` or `imagenet`) to `optimize`.
 
 **Audio, sensors and anything else**: an `.npz` with `X`, the model's inputs exactly as your front end produces them
 (float32, one row per sample, in the model's input shape), and `y`, each sample's class index in the model's output
@@ -123,7 +124,8 @@ class are enough to measure accuracy; more helps the retraining. `check_data` ch
 
 ## Limits
 
-- Model files up to 50 MB (`.tflite`, `.onnx`, or a `.zip` of a firmware export). PyTorch and Keras files are not
+- Model files up to 100 MB (`.tflite`, `.onnx`, a `.zip` of an `.onnx` with the `.onnx.data` weights file its export wrote, or a
+  `.zip` of a firmware project whose `.cc` / `.c` / `.h` file holds the model as a C array). PyTorch and Keras files are not
   accepted: export to `.tflite` or `.onnx` first.
 - Data up to 500 MB (`.npz` or `.zip`; a zip may unpack to 2,000 MB).
 - Runs per day depend on your plan; `account` shows what is left and when the next run is free.
