@@ -17,12 +17,17 @@ Planned as 0.1.1; not released (the version number and the PyPI release wait for
 - SRAM notes name the build the service measured on (a Cortex-M4 / M33 / M7 build with CMSIS-NN, or 32-bit RISC-V), as the
   page does. Every result used to say "a 64-bit build: a 32-bit chip needs somewhat less", Cortex-M33 measurements on
   the default chip included.
-- An SRAM figure the service could not measure is labelled an estimate; an NPU result's SRAM and flash are labelled as
-  Arm Vela's plan, not as TensorFlow Lite Micro measurements.
+- An SRAM figure the service could not measure is not shown ("not measured"), in results and in a thorough run's first
+  result; an NPU result's SRAM and flash are labelled as Arm Vela's plan, not as TensorFlow Lite Micro measurements.
 - Zips the service takes are no longer refused before the upload: an `.onnx` with the `.onnx.data` weights file its
   export wrote, and a firmware project whose model array is in a file not named `model_data.cc` (or written as 32-bit
   words).
-- The model size limit is the service's (100 MB by default, and the service's own figure when it states it), not 50 MB.
+- The model size limit is the service's (100 MB by default, and the service's own figure when it states it), not 50 MB;
+  the tools read the service's figure before checking a model, so a service that takes larger models is not refused at
+  100 MB first.
+- Firmware zips are read in bounded time and memory: the C array reader was quadratic on some sources (nested braces,
+  long string literals) and held about 250 bytes per model byte; it now reads as the service does, the first values of
+  each array for the check before an upload and one whole array, up to 256 MB, for the model's inputs and outputs.
 - `optimize` with a zip of images and a float model (every `.onnx`, a float `.tflite`) stops before the upload when
   `image_scaling` is `auto`, and says which values to pass; the service used to end such a run "not supported".
 - `check_data` says that audio goes as an `.npz` of the model's input features when a zip holds audio files and no

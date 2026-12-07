@@ -66,9 +66,21 @@ def test_cortex_m_measurements_are_not_called_a_64_bit_build():
     assert "a 64-bit build" in fmt.result(_job(summary=_summary(ram_build=None)))      # a figure the service gives no build for
 
 
-def test_an_unmeasured_sram_figure_is_an_estimate_and_an_npu_figure_is_velas_plan():
+def test_an_unmeasured_sram_figure_is_not_shown_and_an_npu_figure_is_velas_plan():
+    """12-06 review: a memory figure a customer reads is measured, never an estimate, even labelled ("SRAM (tensor arena, estimate)" with
+    the estimate's figures)."""
     t = fmt.result(_job(summary=_summary(ram_measured=False, ram_build="cm33", ram_core="Cortex-M33")))
-    assert "SRAM (tensor arena, estimate)" in t and "SRAM is an estimate" in t and "measured on TensorFlow" not in t, t
+    row = next(l for l in t.splitlines() if "SRAM (tensor arena)" in l)
+    assert "estimate" not in row and row.count("not measured") == 2 and "24.1" not in row and "14.2" not in row, t
+    assert "shown only where TensorFlow Lite Micro measured it" in t and "measured on TensorFlow" not in t, t
+    # the service's side flags: the measured side shown, the other not (an older service's summary has none: both left out above)
+    t = fmt.result(_job(summary=_summary(ram_measured=False, ram_before_measured=True, ram_after_measured=False)))
+    row = next(l for l in t.splitlines() if "SRAM (tensor arena)" in l)
+    assert "24.1 KB" in row and "not measured" in row and "14.2" not in row, row
+    # a thorough run's first result: SRAM only when it was measured
+    f = dict(verdict="PASS", ram_before=24640, ram_after=14500, flash_before=47616, flash_after=14200)
+    assert "SRAM" not in fmt.first_line(dict(status="running", first_result=dict(f, ram_measured=False)))
+    assert "SRAM 14.2 KB" in fmt.first_line(dict(status="running", first_result=dict(f, ram_before=None)))
     npu = dict(accelerator="ethos-u55-256", system_config="RA8P1", memory_mode="Sram_Only", vela="5.2.0")
     t = fmt.result(_job(summary=_summary(memory_basis="vela", npu=npu)))
     assert "NPU SRAM (Vela's arena)" in t and "Flash (Vela's model array)" in t and "not measured on a board" in t, t

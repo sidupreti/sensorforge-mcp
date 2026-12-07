@@ -33,9 +33,10 @@ def _mb(n):
     return f"{n / (1024 * 1024):.1f} MB"
 
 
-def check_model(path: str, max_bytes: int | None = None) -> str:
+def check_model(path: str, max_bytes: int | None = None, size_check: bool = True) -> str:
     """The model's absolute path once it is a file the service takes; otherwise a ServiceError saying what to do. max_bytes: the
-    service's own limit when it said it (/api/me limits), else MAX_MODEL_BYTES."""
+    service's own limit when it said it (/api/me limits), else MAX_MODEL_BYTES. size_check=False: no size limit (the local data check,
+    when the service's own limit is not known)."""
     max_bytes = max_bytes or MAX_MODEL_BYTES
     p = resolve(path)
     low = p.lower().rstrip("/")
@@ -54,8 +55,8 @@ def check_model(path: str, max_bytes: int | None = None) -> str:
     n = os.path.getsize(p)
     if n == 0:
         raise ServiceError(f"{p} is empty.")
-    if n > max_bytes:
-        raise ServiceError(f"{os.path.basename(p)} is {_mb(n)}; the service takes models up to {max_bytes // (1024 * 1024)} MB.")
+    if size_check and n > max_bytes:
+        raise ServiceError(f"{os.path.basename(p)} is {_mb(n)}; the service takes models up to {round(max_bytes / (1024 * 1024), 3):g} MB.")
     with open(p, "rb") as f:
         head = f.read(8)
     if low.endswith(".tflite") and head[4:8] != b"TFL3":

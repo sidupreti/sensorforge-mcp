@@ -135,8 +135,11 @@ def first_line(j):
     if not isinstance(f, dict) or not f.get("verdict"):
         return ""
     npu = f.get("memory_basis") == "vela"
+    # SRAM only as measured (the service leaves an estimated side out since 0.1.1's review, 12-06; one it says is unmeasured is not shown)
+    ram_ok = f.get("ram_after") is not None and f.get("ram_measured") is not False
     mem = ", ".join(x for x in [
-        f"{'NPU SRAM' if npu else 'SRAM'} {kb(f.get('ram_before'))} -> {kb(f.get('ram_after'))}" if f.get("ram_after") is not None else "",
+        f"{'NPU SRAM' if npu else 'SRAM'} " + (f"{kb(f.get('ram_before'))} -> " if f.get("ram_before") is not None else "")
+        + kb(f.get("ram_after")) if ram_ok else "",
         f"{'model array' if npu else 'flash'} {kb(f.get('flash_before'))} -> {kb(f.get('flash_after'))}" if f.get("flash_after") is not None else ""] if x)
     tail = (" The thorough search goes on and the better of the two ships; stop_run now keeps this one."
             if j.get("status") == "running" else "")
@@ -166,10 +169,20 @@ SRAM_NOTE_RV = "SRAM measured on TensorFlow Lite Micro built for a 32-bit RISC-V
 SRAM_NOTE_CORE = "SRAM is the tensor arena, measured on TensorFlow Lite Micro built for a {core} core (CMSIS-NN kernels, run under QEMU)."
 SRAM_NOTE_C = ("SRAM and flash after are the C++ with no interpreter's, measured on its build for a {core} core, run under QEMU. The "
                ".tflite in the download needs more SRAM under TensorFlow Lite Micro: get_report says how much.")
-SRAM_NOTE_EST = ("SRAM is an estimate: TensorFlow Lite Micro did not run every file, so a tensor arena was not measured (the notes "
-                 "or get_report say which).")
+# (12-06 review: a memory figure a customer reads is measured, never an estimate, even labelled: an unmeasured arena is not shown)
+SRAM_NOTE_EST = ("SRAM is shown only where TensorFlow Lite Micro measured it: it did not run every file, so a tensor arena was not "
+                 "measured (the notes or get_report say why).")
 SRAM_NOTE_VELA = ("SRAM and flash are the NPU's as Arm Vela {vela}plans them{acc}: its SRAM arena and the compiled model array, not measured "
                   "on a board.")
+
+
+def measured_ram(s, side):
+    """A summary's SRAM figure for one side ("before" / "after") when it was measured (a TensorFlow Lite Micro run's arena, Vela's compile), else
+    None: a service that predates the side flags (ram_before_measured / ram_after_measured) and says ram_measured False has both left out."""
+    v = (s.get(side) or {}).get("ram")
+    if s.get("memory_basis") == "vela" or s.get("ram_measured") is not False:
+        return v
+    return v if s.get(f"ram_{side}_measured") is True else None
 
 
 def sram_note(s):
@@ -221,11 +234,13 @@ def result(j, targets=None, max_notes=3):
         if any(x is not None for x in vals):
             label = "Your file" if b.get("label") in (None, "your file") else "Before"
             vela = s.get("memory_basis") == "vela"
-            ram_l = ("NPU SRAM (Vela's arena)" if vela else
-                     "SRAM (tensor arena, estimate)" if s.get("ram_measured") is False else "SRAM (tensor arena)")
+            ram_l = "NPU SRAM (Vela's arena)" if vela else "SRAM (tensor arena)"
             flash_l = ("Flash (Vela's model array)" if vela else
                        "Flash (firmware: code + model)" if s.get("flash_basis") == "firmware" else "Flash (model file)")
-            rows = [[ram_l, kb(b.get("ram")), kb(a.get("ram")), change(b.get("ram"), a.get("ram"))],
+            rb, ra = measured_ram(s, "before"), measured_ram(s, "after")
+            est = s.get("ram_measured") is False and not vela
+            nm = lambda v: "not measured" if v is None and est else kb(v)
+            rows = [[ram_l, nm(rb), nm(ra), change(rb, ra)],
                     [flash_l, kb(b.get("flash")), kb(a.get("flash")), change(b.get("flash"), a.get("flash"))]]
             if j.get("kind") == "optimize":
                 name = {"dense": "Output fidelity", "multilabel": "Multi-label macro F1"}.get(s.get("task"), "Accuracy")

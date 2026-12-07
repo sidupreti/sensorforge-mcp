@@ -137,6 +137,31 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         hint = f" Did you mean {', '.join(low[n] for n in near)}?" if near else ""
         raise ServiceError(f"Unknown chip {chip!r}.{hint} list_chips shows the chips: " + ", ".join(names) + ".")
 
+    async def model_limit(ask=True):
+        """The service's model size limit in bytes, from /api/me's limits (cached for the session), or None when the service does not say
+        (files.check_model then uses the service's default). 12-06 review: check_model held every model to 100 MB before preflight read the
+        service's own limit, so a service that takes more refused a model it would have taken. ask=False: only a limit already read (the
+        local data check asks nothing of the service)."""
+        if "model_bytes" not in cache:
+            if not ask:
+                return None
+            try:
+                me = await svc.me()
+            except ServiceError as e:
+                if e.status in (401, 403):
+                    raise
+                return None
+            remember_limits(me)
+        return cache.get("model_bytes")
+
+    async def model_file(model_path):
+        """files.check_model with the service's own size limit; a path that is not a file is said before the service is asked."""
+        return files.check_model(model_path, await model_limit() if os.path.isfile(files.resolve(model_path)) else None)
+
+    def remember_limits(me):
+        lim = (me.get("limits") or {}).get("model_mb") if isinstance((me or {}).get("limits"), dict) else None
+        cache["model_bytes"] = int(lim * 1024 * 1024) if isinstance(lim, (int, float)) and lim > 0 else None
+
     async def preflight(kind, effort=None, runs=1, model=None):
         """Before a large upload: the key works, the plan has a run left today (the service may turn an upload away only
         after it has started), and the model is within the service's own size limit when the service says it."""
@@ -146,6 +171,7 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
             if e.status in (401, 403):
                 raise
             return None
+        remember_limits(me)
         lim = (me.get("limits") or {}).get("model_mb") if isinstance(me.get("limits"), dict) else None
         if model and isinstance(lim, (int, float)) and lim > 0 and os.path.getsize(model) > lim * 1024 * 1024:
             raise ServiceError(f"{os.path.basename(model)} is {os.path.getsize(model) / 2**20:.1f} MB; the service takes models "
@@ -338,7 +364,7 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         """Check whether a model runs on one or more chips and how much SRAM and flash it needs there, measured. Takes
         seconds; no data needed. Returns a per-chip verdict with SRAM and flash against each chip's budget, and the SRAM
         lossless would reach. Use it first, before lossless or optimize."""
-        model = files.check_model(model_path)
+        model = await model_file(model_path)
         names = [c.strip() for c in (chips.split(",") if isinstance(chips, str) else (chips or [])) if c and c.strip()]
         if not names:
             ts = await targets()
@@ -390,7 +416,8 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         .npz: X present, float32, each sample in the model's input shape; y one class index per sample within the
         model's outputs; X_test / y_test if given. For an image zip: class folders (or train/ and test/). Explains each
         problem and how to fix it. Nothing is uploaded and no run is used."""
-        model = files.check_model(model_path)
+        lim = await model_limit(ask=False)
+        model = files.check_model(model_path, lim, size_check=lim is not None)     # (a size limit only as the service said it)
         data = files.check_data_file(data_path)
         rep = await anyio.to_thread.run_sync(datacheck.check, model, data, output)
         text = rep.text(os.path.basename(data), os.path.basename(model))
@@ -412,7 +439,7 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         Usually under a minute. Waits for the result, downloads it, and unpacks the model for TensorFlow Lite Micro and
         its C sources into the project. Returns the before -> after figures and the files. If it is still running after
         about four minutes it returns the run id: then call wait_for_run and download."""
-        model = files.check_model(model_path)
+        model = await model_file(model_path)
         chip = await check_chip(chip)
         await preflight("lossless", model=model)
         r = await upload("lossless", chip, model, ctx=ctx)
@@ -459,7 +486,7 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         for about 15 minutes (quick) or up to about 3 hours (thorough), plus any time waiting in line, so this returns
         right away with the run id and its place in the queue: then call wait_for_run(run_id) (again while it says still
         running), and download(run_id) when it passes."""
-        model = files.check_model(model_path)
+        model = await model_file(model_path)
         data = files.check_data_file(data_path)
         chip = await check_chip(chip)
         if image_scaling == "auto" and data.lower().endswith(".zip"):

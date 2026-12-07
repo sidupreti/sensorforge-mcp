@@ -527,6 +527,22 @@ async def test_the_services_own_size_limit_is_checked_before_the_upload(service,
         service.fake.limits = None
 
 
+async def test_a_service_that_takes_larger_models_is_not_refused_at_100_mb_first(service, project, tmp_path):
+    """12-06 review: check_model held every model to 100 MB before preflight read the service's own limit."""
+    big = project / "big.tflite"
+    with open(big, "wb") as f:
+        f.write(b"\x1c\x00\x00\x00TFL3")
+        f.truncate(100 * 1024 * 1024 + 1)         # sparse
+    service.fake.limits = dict(model_mb=200, data_mb=500)
+    try:
+        async with client(service, tmp_path) as c:
+            r, t = await call(c, "check_fit", {"model_path": str(big), "chips": ["nrf54l15"]})
+        # past the local check: the upload reached the service, whose own 413 (the fake's 50 MB) is what answers
+        assert "up to 100 MB" not in t and "larger than 50 MB" in t, t
+    finally:
+        service.fake.limits = None
+
+
 async def test_optimize_says_how_long_a_thorough_run_takes(service, project, tmp_path):
     async with client(service, tmp_path) as c:
         r, t = await call(c, "optimize", {"model_path": str(project / "model.tflite"), "data_path": str(project / "data.npz"),
