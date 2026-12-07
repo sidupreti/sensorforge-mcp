@@ -122,15 +122,22 @@ def _zip_model(p, names):
     zip and a firmware project whose array is not in model_data.cc were refused here, though the service takes both."""
     if any(n.lower().endswith(".tflite") or os.path.basename(n) == "model_data.cc" for n in names):
         return
+    too_large = None
     if carray.sources_in_zip(names):
-        # (the first values of each array only: bounded in time and memory whatever the sources hold, 12-06 review P1)
+        # (the first values of each array only, within the service's own limits: bounded in time and memory whatever the sources hold)
         with zipfile.ZipFile(p) as z:
-            if carray.zip_has_tflite(z, names) is not None:
-                return
+            try:
+                if carray.zip_has_tflite(z, names) is not None:
+                    return
+            except carray.TooLargeToScan:
+                too_large = True            # (the service's check runs out of its limits on these sources too)
     onnx = [n for n in names if n.lower().endswith(".onnx")]
     if len(onnx) > 1:
         raise ServiceError(f"{os.path.basename(p)} holds several .onnx models ({', '.join(os.path.basename(n) for n in onnx[:4])}): "
                            "one model per zip, with the weights file its export wrote beside it.")
+    if not onnx and too_large:
+        raise ServiceError(f"{os.path.basename(p)}: its C sources are too many or too large for the service to find the model's array in: "
+                           "zip only the folder that holds the model's C file (model_data.cc or the like), or pass the .tflite.")
     if not onnx:
         raise ServiceError(f"{os.path.basename(p)} holds no model: a .tflite, a firmware project whose .cc / .c / .h file holds the "
                            "model as a C array, or an .onnx with the weights file its export wrote beside it.")

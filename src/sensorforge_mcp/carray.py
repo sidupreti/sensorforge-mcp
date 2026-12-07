@@ -1,49 +1,69 @@
 """A .tflite compiled into firmware as a C array, found by its contents (bytes 4-7 "TFL3"), whatever the file is called and
-whether it is written as bytes or 32-bit words: the same reading as the service's (sfopt/c_array.py), so a firmware zip the
-service takes is not refused here first. Standard library only.
+whether it is written as bytes or 32-bit words: the same reading as the service's (sfopt/c_array.py, of which this is a copy with
+zip members in place of a folder), so a firmware zip the service takes is not refused here first. Standard library only.
 
-0.1.1 (12-06 review, P1): one regex over the whole file, quadratic (30 KB of nested braces took 4.3 s, 60 KB 18 s), and a list of
-every value (~250 bytes of memory per model byte, with no size cap when the model was read): now as the service reads it, linear
-and bounded. has_tflite() reads only the first values of each array (the check before an upload); tflite_in() reads one whole
-array once its first bytes say TFL3, up to MAX_MODEL_BYTES (ArrayTooLarge). A zip member is read from memory when small, else
-from a temporary file through mmap."""
+0.1.1 (12-06 reviews): one regex over the whole file was quadratic (30 KB of nested braces took 4.3 s, 60 KB 18 s), held about 250
+bytes of memory per model byte, and read_model had no size cap; a bounded rewrite still took 34 s on a 205 MB source with an array
+every 1 KB, and missed a model in a later file once its budget ran out. Now as the service reads it: each "{" found with a plain
+search, an array's first values only for the check before an upload (zip_has_tflite, the service's WEB limits), one whole array up
+to 256 MB for read_model (zip_tflite, JOB limits); files over their own limit are left for the next one, and a search over its
+limits says so (TooLargeToScan). A zip member is read from memory when small, else from a temporary file through mmap."""
 import mmap
 import os
 import re
+import time
 
 C_EXT = (".cc", ".c", ".cpp", ".h", ".hpp")
 MAX_TEXT_BYTES = 400 * 1024 * 1024          # a 100 MB model written as "0x00, " is about 600 MB of text: larger files are not read
 MAX_MODEL_BYTES = 256 * 1024 * 1024         # the most one array is read to (the hosted service takes 100 MB models)
-DECL_BYTES = 1024                           # how far back from "=" a declaration is read
-
-HEAD_TEXT = 4096                            # how far into a block its first values are looked for (the header check)
-HEAD_STEPS = 24                             # and how many tokens (values, braces, comments) at most
+DECL_BYTES = 512                            # how far back from "=" a declaration is read
+EQ_BYTES = 256                              # how far back from "{" its "=" is looked for (whitespace and comments between them)
+HEAD_TEXT = 512                             # an array's first values are looked for this far into it (comments skipped apart) ...
+HEAD_GAP = 64                               # ... each value at most this far (after whitespace) from the one before
+HEAD_STEPS = 24                             # ... in at most this many tokens (values, braces, comments)
 HEAD_BRACES = 3                             # leading "{" before the first value (x[1][N] = {{...}})
-MAX_BLOCKS = 200_000                        # "= {" looked at in one search (a file, a folder): firmware sources hold a few each
+COMMENT_SKIP = 64 * 1024                    # a comment at an array's start is skipped up to this long
+FIND_WINDOW = 4 << 20                       # "{" is searched for this much text at a time (one regex or search call holds the GIL)
 CHUNK_TEXT = 1 << 20                        # the text of a flat block is read a megabyte at a time
 MAX_DIGITS = 24                             # a value with more digits is no array element (and int() of a long decimal is slow)
+MAX_DEPTH = 8                               # nested braces inside an array (x[1][N] = {{...}} is 2)
 
-_OPEN = re.compile(rb"=\s*\{")
+# a search's limits: "{" looked at and blocks ("= {") read, in one file and in all; seconds of the upload check (None: no limit)
+WEB = dict(braces=100_000, blocks=8_000, file_braces=50_000, file_blocks=1_000, seconds=0.3)
+JOB = dict(braces=4_000_000, blocks=400_000, file_braces=1_000_000, file_blocks=100_000, seconds=None)
+
 # what a block's values are scanned for: braces (a nested block, the block's end), comments (skipped), numbers
 _TOK = re.compile(rb"([{}])|(/\*|//)|(?<![\w.])([-+]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)[uUlL]*(?![\w.])")
 _NUM = re.compile(rb"(?<![\w.])([-+]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)[uUlL]*(?![\w.])")
 _HEX_DIGITS = b"0123456789abcdefABCDEF"
 _COMMENT_START = re.compile(rb"/\*|//")
+_W8 = re.compile(r"\b(u?int64_t|uint64|int64|long\s+long)\b")
+_W4 = re.compile(r"\b(u?int32_t|uint32|int32|unsigned\s+int|unsigned\s+long|signed\s+int|int|long)\b(?!\s*\*)")
+_W1 = re.compile(r"\b(char|u?int8_t|uint8|int8)\b")
+_W2 = re.compile(r"\b(u?int16_t|uint16|int16|short)\b")
 
 
 class ArrayTooLarge(ValueError):
     """An array that reads TFL3 but holds more than MAX_MODEL_BYTES."""
 
 
+class ArrayUnreadable(ValueError):
+    """An array whose first bytes say TFL3 but which cannot be read to its end (it does not end, nests too deep, or holds something
+    that is not a value)."""
+
+
+class TooLargeToScan(ValueError):
+    """A search that ran out of its limits before it found a model: the sources were not all read, so it cannot say there is none."""
+
+
 def _width(decl):
     """Bytes per element of the array declared in decl: 4 for 32-bit words, 2 for 16-bit, 8 for 64-bit, else 1 (char, uint8_t)."""
     d = " ".join(decl.split())
-    if re.search(r"\b(u?int64_t|uint64|int64|long\s+long)\b", d):
+    if _W8.search(d):
         return 8
-    if re.search(r"\b(u?int32_t|uint32|int32|unsigned\s+int|unsigned\s+long|signed\s+int|int|long)\b(?!\s*\*)", d) and \
-            not re.search(r"\b(char|u?int8_t|uint8|int8)\b", d):
+    if _W4.search(d) and not _W1.search(d):
         return 4
-    if re.search(r"\b(u?int16_t|uint16|int16|short)\b", d):
+    if _W2.search(d):
         return 2
     return 1
 
@@ -89,45 +109,140 @@ def _decl(buf, eq):
     return b" ".join(l for l in lines if not l.strip().startswith(b"#")).decode("latin-1")
 
 
+def _eq_before(buf, p):
+    """Where the "=" of an initializer whose "{" is at p is, whitespace and comments between them skipped (`x[] = /* data */ {`),
+    else -1."""
+    lo = max(0, p - EQ_BYTES)
+    seg = bytes(buf[lo:p])
+    for _ in range(4):
+        s = seg.rstrip()
+        if s.endswith(b"="):
+            return lo + len(s) - 1
+        if s.endswith(b"*/"):
+            k = s.rfind(b"/*", 0, len(s) - 2)
+            if k < 0:
+                return -1
+            seg = s[:k]
+            continue
+        k = s.find(b"//", s.rfind(b"\n") + 1)          # a line comment between them: `= // data` + newline + `{`
+        if k < 0:
+            return -1
+        seg = s[:k]
+    return -1
+
+
+class _Text:
+    """One source's text, with its last search for each comment end remembered: a search never covers text an earlier one passed (a
+    file of `x[]={//` with no newline cost one scan of the file per block), and none goes further than its limit (one call holds the
+    GIL)."""
+    def __init__(self, buf):
+        self.buf, self.n, self._last, self._close = buf, len(buf), {}, None
+
+    def next(self, sub, start, limit):
+        """The first sub in [start, start + limit), else -1."""
+        end = min(self.n, start + limit)
+        s0, e0, r = self._last.get(sub, (-1, -1, -1))
+        if 0 <= s0 <= start:
+            if r >= 0 and start <= r:
+                return r if r + len(sub) <= end else -1           # (none between start and r: [s0, r) held none)
+            if r < 0 and start <= e0:
+                if end <= e0:
+                    return -1
+                r = self.buf.find(sub, max(start, e0 - len(sub) + 1), end)     # (only the text past the last search)
+                self._last[sub] = (s0, end, r)
+                return r
+        r = self.buf.find(sub, start, end)
+        self._last[sub] = (start, end, r)
+        return r
+
+    def closes(self, pos):
+        """Whether a "}" follows pos (an array that never ends is not taken, by the upload check as by the run)."""
+        if self._close is None:
+            self._close = self.buf.rfind(b"}")
+        return pos <= self._close
+
+
 class _Budget:
-    """How many more "= {" one search looks at (MAX_BLOCKS over a folder's files): a file of nothing but "x[] = {" costs a bounded
-    time, not one proportional to its size times the number of such files."""
-    def __init__(self, n=None):
-        self.left = MAX_BLOCKS if n is None else n
+    """A search's limits (WEB, JOB) as it goes: what is left in all, the files left before their end (cut), and whether the search
+    itself ran out (out)."""
+    def __init__(self, limits=None):
+        L = dict(limits or JOB)
+        self.braces, self.blocks = L["braces"], L["blocks"]
+        self.file_braces, self.file_blocks = L["file_braces"], L["file_blocks"]
+        self.deadline = time.monotonic() + L["seconds"] if L.get("seconds") else None
+        self.cut, self.out = [], False
+
+    def late(self):
+        if self.deadline is not None and time.monotonic() > self.deadline:
+            self.out = True
+        return self.out
 
 
-def _blocks(buf, budget=None):
-    """(body start, element width) of each "<declaration>[...] = {" of a source, in order (as many as the budget allows)."""
-    budget = budget or _Budget()
-    for m in _OPEN.finditer(buf):
-        if budget.left <= 0:
+def _blocks(T, budget, name=None):
+    """(body start, element width) of each "<declaration>[...] = {" of a source, in order, as far as the budget allows."""
+    buf, n = T.buf, T.n
+    fb, fk, pos, i = budget.file_braces, budget.file_blocks, 0, 0
+    while pos < n:
+        end = min(n, pos + FIND_WINDOW)
+        p = buf.find(b"{", pos, end)
+        if p < 0:
+            pos = end
+            if budget.late():
+                return
+            continue
+        pos = p + 1
+        i += 1
+        budget.braces -= 1; fb -= 1
+        if budget.braces < 0 or (i & 63 == 0 and budget.late()):
+            budget.out = True
             return
-        budget.left -= 1
-        decl = _decl(buf, m.start())
+        if fb < 0:
+            budget.cut.append(name); return
+        eq = _eq_before(buf, p)
+        if eq < 0:
+            continue
+        budget.blocks -= 1; fk -= 1
+        if budget.blocks < 0:
+            budget.out = True
+            return
+        if fk < 0:
+            budget.cut.append(name); return
+        decl = _decl(buf, eq)
         if "[" in decl or "array<" in decl:         # x[N], x[1][N], std::array<uint8_t, N> x
-            yield m.end(), _width(decl.split("array<", 1)[-1] if "array<" in decl else decl)
+            yield p + 1, _width(decl.split("array<", 1)[-1] if "array<" in decl else decl)
 
 
-def _skip_comment(buf, m, n):
-    """Where the text resumes after the comment that m starts (n when it does not end before n)."""
+def _comment_end(T, m):
+    """Where the text resumes after the comment m starts, or -1 when it does not end within COMMENT_SKIP."""
     if m.group(2) == b"//":
-        e = buf.find(b"\n", m.end(), n)
-        return e if e >= 0 else n
-    e = buf.find(b"*/", m.end(), n)
-    return e + 2 if e >= 0 else n
+        return T.next(b"\n", m.end(), COMMENT_SKIP)
+    e = T.next(b"*/", m.end(), COMMENT_SKIP)
+    return e + 2 if e >= 0 else -1
 
 
-def _head(buf, pos, w):
+def _head(T, pos, w):
     """The first 8 bytes of the block opening at pos (just after its "{"), or fewer when it holds fewer values before it ends or
-    turns into something else: at most HEAD_STEPS tokens within HEAD_TEXT bytes are looked at, whatever the file holds."""
+    turns into something else. Bounded whatever the file holds: whitespace is skipped by slicing, each token is looked for at most
+    HEAD_GAP bytes on, at most HEAD_STEPS of them within HEAD_TEXT bytes (a comment's length apart, up to COMMENT_SKIP)."""
+    buf = T.buf
     out = bytearray()
     mask = (1 << (8 * w)) - 1
-    n, steps, braces = min(len(buf), pos + HEAD_TEXT), 0, 0
+    n, steps, braces = min(T.n, pos + HEAD_TEXT), 0, 0
     while pos < n and steps < HEAD_STEPS:
-        m = _TOK.search(buf, pos, n)
+        seg = bytes(buf[pos:min(n, pos + HEAD_GAP)])
+        pos += len(seg) - len(seg.lstrip())
+        if len(seg.lstrip()) == 0 and pos < n:      # a run of whitespace as long as the gap: looked at again from its end
+            steps += 1
+            continue
+        win = min(n, pos + HEAD_GAP)
+        m = _TOK.search(buf, pos, win)
         steps += 1
         if m is None:
             break
+        if m.group(4) is not None and m.end() == win < T.n:
+            m = _TOK.match(buf, m.start(), min(T.n, m.start() + HEAD_GAP))      # (a value the window's end cut short: read whole)
+            if m is None:
+                break
         pos = m.end()
         if m.group(1) is not None:
             braces += 1
@@ -135,7 +250,10 @@ def _head(buf, pos, w):
                 break
             continue                               # a leading "{" (x[1][N] = {{...}})
         if m.group(2) is not None:
-            pos = _skip_comment(buf, m, n)
+            e = _comment_end(T, m)
+            if e < 0:
+                break
+            pos, n = e, min(T.n, e + HEAD_TEXT)
             continue
         digits = m.group(4)
         if len(digits) > MAX_DIGITS:
@@ -148,13 +266,13 @@ def _head(buf, pos, w):
 
 
 def _read(buf, pos, w):
-    """The whole block opening at pos (just after its "{") as bytes, nested braces read through; None when it does not end or holds
-    something that is not a value. ArrayTooLarge past MAX_MODEL_BYTES. A flat block without comments (xxd, TensorFlow's generator)
-    is read a chunk of text at a time; anything else value by value."""
+    """The whole block opening at pos (just after its "{") as a bytearray, nested braces read through (at most MAX_DEPTH deep).
+    ArrayUnreadable when it does not end or holds something that is not a value; ArrayTooLarge past MAX_MODEL_BYTES. A flat block
+    without comments (xxd, TensorFlow's generator) is read a chunk of text at a time; anything else value by value."""
     n = len(buf)
     end = buf.find(b"}", pos)
     if end < 0:
-        return None
+        raise ArrayUnreadable("its C array starts like a .tflite model but does not end (no closing brace)")
     if buf.find(b"{", pos, end) < 0 and buf.find(b"/", pos, end) < 0:
         return _read_flat(buf, pos, end, w)
     out = bytearray()
@@ -163,24 +281,33 @@ def _read(buf, pos, w):
     while pos < n:
         m = _TOK.search(buf, pos)
         if m is None:
-            return None                            # the text ends inside the block
+            break                                  # the text ends inside the block
         pos = m.end()
         if m.group(1) is not None:
             depth += 1 if m.group(1) == b"{" else -1
             if depth == 0:
-                return bytes(out)
+                return out
+            if depth > MAX_DEPTH:
+                raise ArrayUnreadable(f"its C array starts like a .tflite model but nests more than {MAX_DEPTH} braces deep")
             continue
         if m.group(2) is not None:
-            pos = _skip_comment(buf, m, n)
+            if m.group(2) == b"//":
+                e = buf.find(b"\n", pos)
+            else:
+                e = buf.find(b"*/", pos)
+                e = e + 2 if e >= 0 else -1
+            if e < 0:
+                break
+            pos = e
             continue
         digits = m.group(4)
         if len(digits) > MAX_DIGITS:
-            return None
+            raise ArrayUnreadable("its C array starts like a .tflite model but holds a number too long to be one of its bytes")
         v = -_int(digits) if m.group(3) == b"-" else _int(digits)
         out += (v & mask).to_bytes(w, "little")
         if len(out) > MAX_MODEL_BYTES:
             raise ArrayTooLarge(f"its C array holds more than {MAX_MODEL_BYTES // (1024 * 1024)} MB")
-    return None
+    raise ArrayUnreadable("its C array starts like a .tflite model but does not end (its braces do not close)")
 
 
 def _hex_bytes(chunk):
@@ -198,8 +325,9 @@ def _hex_bytes(chunk):
 
 
 def _read_flat(buf, pos, end, w):
-    """The values between pos and end (a block without braces or comments inside) as bytes, CHUNK_TEXT bytes of text at a time:
-    "0xNN" bytes straight through bytes.fromhex, anything else value by value."""
+    """The values between pos and end (a block without braces or comments inside) as a bytearray, CHUNK_TEXT bytes of text at a time:
+    "0xNN" bytes straight through bytes.fromhex, anything else value by value. (A bytearray, not a copy of it as bytes: at the size
+    cap the copy was another 256 MB.)"""
     out = bytearray()
     mask = (1 << (8 * w)) - 1
     a = pos
@@ -215,36 +343,38 @@ def _read_flat(buf, pos, end, w):
             for m in _NUM.finditer(buf, a, b):         # (one value at a time: a list of them held ~100 bytes a value)
                 digits = m.group(2)
                 if len(digits) > MAX_DIGITS:
-                    return None
+                    raise ArrayUnreadable("its C array starts like a .tflite model but holds a number too long to be one of its bytes")
                 v = -_int(digits) if m.group(1) == b"-" else _int(digits)
                 out += (v & mask).to_bytes(w, "little")
         a = b
         if len(out) > MAX_MODEL_BYTES:
             raise ArrayTooLarge(f"its C array holds more than {MAX_MODEL_BYTES // (1024 * 1024)} MB")
-    return bytes(out)
+    return out
 
 
 def _as_buf(text):
     return text.encode("latin-1", "replace") if isinstance(text, str) else text
 
 
-def has_tflite(text, budget=None):
-    """Whether a C source holds an array whose bytes 4-7 are "TFL3": only the first values of each block are read (the web
+def has_tflite(text, budget=None, name=None):
+    """Whether a C source holds an array whose bytes 4-7 are "TFL3" and that a "}" follows: only its first values are read (the web
     process's check; bounded in time and memory whatever the file holds)."""
-    buf = _as_buf(text)
-    for pos, w in _blocks(buf, budget):
-        if _head(buf, pos, w)[4:8] == b"TFL3":
+    T = _Text(_as_buf(text))
+    budget = budget or _Budget(WEB)
+    for pos, w in _blocks(T, budget, name):
+        if _head(T, pos, w)[4:8] == b"TFL3" and T.closes(pos):
             return True
     return False
 
 
-def tflite_in(text, budget=None):
-    """The first array of a C source that is a .tflite (bytes 4-7 "TFL3"), or None. ArrayTooLarge past MAX_MODEL_BYTES."""
-    buf = _as_buf(text)
-    for pos, w in _blocks(buf, budget):
-        if _head(buf, pos, w)[4:8] == b"TFL3":
-            # read once: a block that does not end holds every later "= {" of the file, so nothing after it is read again
-            return _read(buf, pos, w)
+def tflite_in(text, budget=None, name=None):
+    """The first array of a C source that is a .tflite (bytes 4-7 "TFL3", a "}" after it), as a bytearray, or None. ArrayTooLarge
+    past MAX_MODEL_BYTES; ArrayUnreadable for one that cannot be read to its end (nothing after it is read: it holds the rest)."""
+    T = _Text(_as_buf(text))
+    budget = budget or _Budget(JOB)
+    for pos, w in _blocks(T, budget, name):
+        if _head(T, pos, w)[4:8] == b"TFL3" and T.closes(pos):
+            return _read(T.buf, pos, w)
     return None
 
 
@@ -267,9 +397,7 @@ def _in_file(path, read, budget=None):
     if mm is None:
         return None
     try:
-        if mm.find(b"{") < 0:
-            return None
-        return read(mm, budget)
+        return read(mm, budget, os.path.basename(path))
     finally:
         mm.close()
 
@@ -284,53 +412,95 @@ def has_tflite_file(path, budget=None):
     return bool(_in_file(path, has_tflite, budget))
 
 
+def order(paths, size):
+    """C sources in the order they are searched: files whose name says model first, then the largest (a model's array is most of its
+    file, and usually the largest source of a firmware tree), then the shallowest."""
+    return sorted(paths, key=lambda p: ("model" not in os.path.basename(p).lower(), -size(p), p.replace("\\", "/").count("/"), p))
+
+
+TOO_LARGE_TO_SCAN = ("the C sources are too many or too large to find the model's array in ({why}): give only the folder that holds the "
+                     "model's C file (model_data.cc or the like), or the .tflite")
+
+
+def too_large(budget):
+    """TooLargeToScan for a search that ran out of its limits, or left files before their end, without finding a model."""
+    why = ("the search's limit was reached" if budget.out else
+           "not read to the end: " + ", ".join(str(c) for c in budget.cut[:3]) + (", ..." if len(budget.cut) > 3 else ""))
+    return TooLargeToScan(TOO_LARGE_TO_SCAN.format(why=why))
+
+
+
+
 IN_MEMORY_BYTES = 8 * 1024 * 1024           # a zip member up to this size is read in memory; a larger one from a temporary file
+SKIP_DIRS = ("__MACOSX", "build", "node_modules", "__pycache__")       # (as the service's sfopt.c_array._sources, with hidden folders)
 
 
 def _member(z, name, read, budget):
-    """read(buffer, budget) of a zip member's text (None when it is larger than MAX_TEXT_BYTES)."""
+    """read(buffer, budget, name) of a zip member's text (None when it is larger than MAX_TEXT_BYTES)."""
     import shutil
     import tempfile
     info = z.getinfo(name)
     if info.file_size == 0 or info.file_size > MAX_TEXT_BYTES:
         return None
     if info.file_size <= IN_MEMORY_BYTES:
-        return read(z.read(info), budget)
+        return read(z.read(info), budget, os.path.basename(name))
     with tempfile.TemporaryDirectory(prefix="sf_carray_") as d:
         p = os.path.join(d, "member.c")
         with z.open(info) as src, open(p, "wb") as dst:
             shutil.copyfileobj(src, dst, 1 << 20)
-        return _in_file(p, read, budget)
+        mm = _open_source(p)
+        if mm is None:
+            return None
+        try:
+            return read(mm, budget, os.path.basename(name))
+        finally:
+            mm.close()
 
 
-def sources_in_zip(names):
-    """The C sources among a zip's names, in the order the service reads them (files whose name says model first)."""
-    return sorted((n for n in names if n.lower().endswith(C_EXT) and not os.path.basename(n).startswith("._")
-                   and not n.startswith("__MACOSX/")),
-                  key=lambda n: ("model" not in os.path.basename(n).lower(), n.count("/"), n))
+def sources_in_zip(names, z=None):
+    """The C sources among a zip's names, in the order the service reads them (files whose name says model first, then the largest),
+    leaving out the folders the service leaves out (build/, node_modules/, hidden ones, ...)."""
+    def kept(n):
+        parts = n.replace("\\", "/").split("/")
+        return (n.lower().endswith(C_EXT) and not parts[-1].startswith("._")
+                and not any(p_.startswith(".") or p_ in SKIP_DIRS for p_ in parts[:-1]))
+    size = (lambda n: z.getinfo(n).file_size) if z is not None else (lambda n: 0)
+    return order([n for n in names if kept(n)], size)
 
 
-def zip_has_tflite(z, names):
-    """The first C source of a zip whose array reads as a .tflite at its start (its first values only), or None."""
-    budget = _Budget()
-    for n in sources_in_zip(names):
+def zip_has_tflite(z, names, limits=None):
+    """The first C source of a zip whose array reads as a .tflite at its start (its first values only, a "}" after it), or None.
+    TooLargeToScan when the service's limits (WEB, without its time limit: the count is what decides here) ran out first."""
+    budget = _Budget(limits or dict(WEB, seconds=None))
+    for n in sources_in_zip(names, z):
         if _member(z, n, has_tflite, budget):
             return n
-        if budget.left <= 0:
+        if budget.out:
             break
+    if budget.out or budget.cut:
+        raise too_large(budget)
     return None
 
 
-def zip_tflite(z, names):
-    """(name, bytes) of the first C source of a zip holding a .tflite array, or (None, None). ArrayTooLarge past MAX_MODEL_BYTES."""
-    budget = _Budget()
-    for n in sources_in_zip(names):
+def zip_tflite(z, names, limits=None):
+    """(name, bytearray) of the first C source of a zip holding a .tflite array, or (None, None). ArrayTooLarge past MAX_MODEL_BYTES;
+    ArrayUnreadable when the only arrays that start like a model cannot be read; TooLargeToScan when the limits ran out first."""
+    budget = _Budget(limits or JOB)
+    unreadable = None
+    for n in sources_in_zip(names, z):
         try:
             data = _member(z, n, tflite_in, budget)
         except ArrayTooLarge as e:
             raise ArrayTooLarge(f"{os.path.basename(n)}: {e}") from None
+        except ArrayUnreadable as e:
+            unreadable = unreadable or ArrayUnreadable(f"{os.path.basename(n)}: {e}")
+            continue
         if data is not None:
             return n, data
-        if budget.left <= 0:
+        if budget.out:
             break
+    if unreadable is not None:
+        raise unreadable
+    if budget.out or budget.cut:
+        raise too_large(budget)
     return None, None

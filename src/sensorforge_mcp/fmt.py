@@ -281,7 +281,10 @@ def next_step(j, downloaded=False):
         return ("Next: lossless(model, chip) gives less SRAM/flash with outputs identical to yours (no data); "
                 "optimize(model, data, chip) goes further within an accuracy limit.")
     if o == "no_model":
-        return ("Next: no model met every limit. Loosen one (accuracy_limit, ram_kb / flash_kb, or effort='thorough') and "
+        # (never the setting the run already used: a thorough run is not told to try effort='thorough', 12-06 second review)
+        thorough = j.get("mode") == "thorough" or (j.get("params") or {}).get("effort") == "thorough"
+        return ("Next: no model met every limit. Loosen one (accuracy_limit, ram_kb / flash_kb"
+                + (")" if thorough else ", or effort='thorough')") + " and "
                 f"run optimize again; get_report(\"{rid}\") has the details.")
     if o == "pass":
         if downloaded:

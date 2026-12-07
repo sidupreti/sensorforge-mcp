@@ -132,16 +132,15 @@ def test_c_array_reading_is_linear_on_pathological_sources(tmp_path):
     from sensorforge_mcp import carray
     for what, src in _PATHOLOGICAL.items():
         t0 = time.time()
-        head = carray.has_tflite(src)
-        assert carray.tflite_in(src) is None and head == (what == "no ends"), what       # (its first bytes say TFL3; it never ends)
+        # ("no ends" starts like a model but never ends: neither the check nor the reader takes it, as the service)
+        assert not carray.has_tflite(src) and carray.tflite_in(src) is None, what
         assert time.time() - t0 < 2.0, (what, time.time() - t0)
     z = tmp_path / "fw.zip"
     with zipfile.ZipFile(z, "w") as f:
         for i, (what, src) in enumerate(_PATHOLOGICAL.items()):
-            if what != "no ends":
-                f.writestr(f"fw/lib/t{i}.c", src)
+            f.writestr(f"fw/lib/t{i}.c", src)
     t0 = time.time()
-    with pytest.raises(ServiceError, match="holds no model"):
+    with pytest.raises(ServiceError, match="holds no model|too many or too large"):
         files.check_model(str(z))
     assert time.time() - t0 < 5.0
     # a 2D array, a std::array and an array with offset comments are read
@@ -151,6 +150,43 @@ def test_c_array_reading_is_linear_on_pathological_sources(tmp_path):
                 f"static const std::array<uint8_t, {len(data)}> m = {{{{{hexes}}}}};",
                 "const unsigned char m[] = {\n" + "\n".join(f"  /* 0x{i:04x} */ 0x{b:02x}," for i, b in enumerate(data)) + "\n};"):
         assert carray.tflite_in(src) == data
+
+
+def test_next_step_after_a_thorough_run_does_not_suggest_thorough():
+    rej = dict(verdict="REJECTED: accuracy")
+    q = fmt.next_step(_job(summary=rej, verdict="REJECTED: accuracy"))
+    t = fmt.next_step(_job(summary=rej, verdict="REJECTED: accuracy", mode="thorough"))
+    assert "effort='thorough'" in q and "effort='thorough'" not in t and "accuracy_limit, ram_kb / flash_kb)" in t, (q, t)
+
+
+def test_c_array_check_is_fast_on_purpose_made_zips_and_reads_the_model_after_them(tmp_path):
+    """12-06 second review: a 0.57 MB zip of a 205 MB source with an array every 1 KB took 34 s here, and once the budget ran out a valid
+    model in a later file was called missing. Within the service's limits now; a file over its own limit is left for the next one,
+    build/ and hidden folders are not read, and a zip over the limits is said so before any upload."""
+    from sensorforge_mcp import carray
+    data = open(INT8, "rb").read()
+    model = "const unsigned char g_net[] = {" + ", ".join(f"0x{b:02x}" for b in data) + "};\n"
+    z = tmp_path / "fw.zip"
+    with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as f:
+        f.writestr("fw/src/tables.c", ("x[] = {" + "a" * 1017 + "\n") * 20000)
+        f.writestr("fw/src/z_net.cc", model)
+        f.writestr("fw/build/model_old.cc", "const unsigned char g[] = {0x1c,0,0,0,0x54,0x46,0x4c,0x33,1,2};\n")
+        f.writestr("fw/.git/model_x.c", "const unsigned char g[] = {0x1c,0,0,0,0x54,0x46,0x4c,0x33,1,2};\n")
+    with zipfile.ZipFile(z) as zz:
+        names = zz.namelist()
+        assert carray.sources_in_zip(names, zz) == ["fw/src/tables.c", "fw/src/z_net.cc"]
+        t0 = time.process_time()
+        assert carray.zip_has_tflite(zz, names) == "fw/src/z_net.cc"
+        assert time.process_time() - t0 < 1.0
+    assert files.check_model(str(z)) == str(z) and read_model(str(z)).inputs[0].shape == [None, 49, 10, 1]
+    big = tmp_path / "many.zip"
+    with zipfile.ZipFile(big, "w", zipfile.ZIP_DEFLATED) as f:
+        for i in range(10):
+            f.writestr(f"fw/lib/t{i}.c", (("int long " * 50)[:500] + "x[] = {1, 2};\n") * 3000)
+    t0 = time.process_time()
+    with pytest.raises(ServiceError, match="too many or too large for the service to find the model's array in"):
+        files.check_model(str(big))
+    assert time.process_time() - t0 < 1.0
 
 
 def test_c_array_check_reads_a_header_and_the_reader_holds_about_the_model(tmp_path, monkeypatch):

@@ -27,7 +27,11 @@ Planned as 0.1.1; not released (the version number and the PyPI release wait for
   100 MB first.
 - Firmware zips are read in bounded time and memory: the C array reader was quadratic on some sources (nested braces,
   long string literals) and held about 250 bytes per model byte; it now reads as the service does, the first values of
-  each array for the check before an upload and one whole array, up to 256 MB, for the model's inputs and outputs.
+  each array for the check before an upload and one whole array, up to 256 MB, for the model's inputs and outputs. The
+  check stays within the service's own limits (a zip of sources too large to search is said so before the upload, never
+  "holds no model"), reads the largest sources first, leaves out build/, node_modules/ and hidden folders as the service
+  does, and takes `= /* comment */ {` and a long comment at an array's start.
+- After a thorough run that found no model within every limit, the next step no longer suggests `effort='thorough'`.
 - `optimize` with a zip of images and a float model (every `.onnx`, a float `.tflite`) stops before the upload when
   `image_scaling` is `auto`, and says which values to pass; the service used to end such a run "not supported".
 - `check_data` says that audio goes as an `.npz` of the model's input features when a zip holds audio files and no
