@@ -34,8 +34,10 @@ MAX_DEPTH = 8                               # nested braces inside an array (x[1
 # a search's limits: "{" looked at and blocks ("= {") read, in one file and in all; and a backstop in seconds of this thread's own CPU
 # (time.thread_time: not the folder walk, not other threads, not page faults' waits), None: none. The counts decide, the same on every
 # machine and in the MCP server's check; the backstop only bounds a machine far slower than measured (12-06 third review: a 0.3 s
-# wall-clock limit refused the ESP-IDF tree's model on an idle Mac, and anything with one busy thread beside it)
-WEB = dict(braces=100_000, blocks=8_000, file_braces=50_000, file_blocks=1_000, seconds=1.0)
+# wall-clock limit refused the ESP-IDF tree's model on an idle Mac, and anything with one busy thread beside it). Measured: the count
+# limits cost at most ~0.4 s of CPU on real trees (Zephyr, ESP-IDF, an Edge Impulse SDK, no model in them), and a CPU-bound Python
+# thread beside the check inflates this thread's own CPU about 3x (its waits for the GIL): 2 s keeps the counts deciding there too
+WEB = dict(braces=100_000, blocks=8_000, file_braces=50_000, file_blocks=1_000, seconds=2.0)
 JOB = dict(braces=4_000_000, blocks=400_000, file_braces=1_000_000, file_blocks=100_000, seconds=None)
 
 # what a block's values are scanned for: braces (a nested block, the block's end), comments (skipped), numbers
