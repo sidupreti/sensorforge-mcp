@@ -121,13 +121,11 @@ def _zip_model(p, names):
     zip and a firmware project whose array is not in model_data.cc were refused here, though the service takes both."""
     if any(n.lower().endswith(".tflite") or os.path.basename(n) == "model_data.cc" for n in names):
         return
-    srcs = sorted((n for n in names if n.lower().endswith(carray.C_EXT)), key=lambda n: ("model" not in os.path.basename(n).lower(), n))
-    if srcs:
+    if carray.sources_in_zip(names):
+        # (the first values of each array only: bounded in time and memory whatever the sources hold, 12-06 review P1)
         with zipfile.ZipFile(p) as z:
-            for n in srcs:
-                info = z.getinfo(n)
-                if info.file_size <= carray.MAX_TEXT_BYTES and carray.tflite_in(z.read(info).decode("utf-8", "replace")) is not None:
-                    return
+            if carray.zip_has_tflite(z, names) is not None:
+                return
     onnx = [n for n in names if n.lower().endswith(".onnx")]
     if len(onnx) > 1:
         raise ServiceError(f"{os.path.basename(p)} holds several .onnx models ({', '.join(os.path.basename(n) for n in onnx[:4])}): "

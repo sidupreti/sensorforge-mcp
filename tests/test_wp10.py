@@ -100,6 +100,78 @@ def test_an_onnx_with_its_weights_file_and_a_renamed_c_array_are_taken(tmp_path)
     assert read_model(str(fw)).inputs[0].shape == [None, 49, 10, 1]
 
 
+_PATHOLOGICAL = {
+    "nested braces": "x[] = " + "{" * 30000 + "}" * 30000,
+    "an array per brace": "x[]={" * 12000,
+    "unclosed comments in arrays": "x[]={/*/*" * 6000,
+    "a 2D array": "const unsigned char m[1][20000] = {{" + ", ".join("0x%02x" % (b % 256) for b in range(20000)) + "}};",
+    "std::array": "std::array<uint8_t, 20000> m = {{" + ", ".join(str(b % 256) for b in range(20000)) + "}};",
+    "a model as a string literal": 'const char m[] = "' + "\\x1c" * 60000 + '";',
+    "a #define byte list": "#define BYTES " + ", ".join("0x%02x" % (b % 256) for b in range(20000)) + "\nconst unsigned char m[] = { BYTES };",
+    "unclosed comments": "/*" * 30000 + " x[] = {1};",
+    "a 100,000-digit number": "x[] = {" + "1" * 100000 + "};",
+    "no ends": "const unsigned char m[] = {" + "0x1c, 0x00, 0x00, 0x00, 0x54, 0x46, 0x4c, 0x33, " * 4000,
+}
+
+
+def test_c_array_reading_is_linear_on_pathological_sources(tmp_path):
+    """12-06 review P1: one regex over the whole file took 4.3 s on 30 KB of nested braces and 18 s on 60 KB. Each of these is passed
+    over in well under a second, by the check before an upload and by read_model."""
+    from sensorforge_mcp import carray
+    for what, src in _PATHOLOGICAL.items():
+        t0 = time.time()
+        head = carray.has_tflite(src)
+        assert carray.tflite_in(src) is None and head == (what == "no ends"), what       # (its first bytes say TFL3; it never ends)
+        assert time.time() - t0 < 2.0, (what, time.time() - t0)
+    z = tmp_path / "fw.zip"
+    with zipfile.ZipFile(z, "w") as f:
+        for i, (what, src) in enumerate(_PATHOLOGICAL.items()):
+            if what != "no ends":
+                f.writestr(f"fw/lib/t{i}.c", src)
+    t0 = time.time()
+    with pytest.raises(ServiceError, match="holds no model"):
+        files.check_model(str(z))
+    assert time.time() - t0 < 5.0
+    # a 2D array, a std::array and an array with offset comments are read
+    data = open(INT8, "rb").read()
+    hexes = ", ".join(f"0x{b:02x}" for b in data)
+    for src in (f"const unsigned char m[1][{len(data)}] = {{{{{hexes}}}}};",
+                f"static const std::array<uint8_t, {len(data)}> m = {{{{{hexes}}}}};",
+                "const unsigned char m[] = {\n" + "\n".join(f"  /* 0x{i:04x} */ 0x{b:02x}," for i, b in enumerate(data)) + "\n};"):
+        assert carray.tflite_in(src) == data
+
+
+def test_c_array_check_reads_a_header_and_the_reader_holds_about_the_model(tmp_path, monkeypatch):
+    """The list of every value cost ~250 bytes per model byte, and read_model had no size cap. The check before an upload reads a
+    few values of each array; read_model holds about the model's own bytes, and stops at its cap with a clear error."""
+    import tracemalloc
+    from sensorforge_mcp import carray, modelinfo
+    head = open(INT8, "rb").read()
+    data = head + bytes((i * 7919) & 0xFF for i in range(12 * 1024 * 1024 - len(head)))     # 12 MB: read from a temporary file
+    cc = "const unsigned char g_model_data[] = {\n" + ",\n".join(
+        ", ".join(f"0x{b:02x}" for b in data[i:i + 12]) for i in range(0, len(data), 12)) + "\n};\n"
+    fw = tmp_path / "fw.zip"
+    with zipfile.ZipFile(fw, "w", zipfile.ZIP_DEFLATED) as f:
+        f.writestr("fw/src/model_data.cc", cc)
+        f.writestr("fw/src/other.cc", "x[]={" * 1000)
+    del cc
+    with zipfile.ZipFile(fw) as z:
+        names = z.namelist()
+        tracemalloc.start()
+        t0 = time.time()
+        assert carray.zip_has_tflite(z, names) == "fw/src/model_data.cc"
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.reset_peak()
+        assert time.time() - t0 < 10 and peak < 8 * 1024 * 1024, peak         # (the member is copied out in 1 MB pieces)
+        n, got = carray.zip_tflite(z, names)
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+    assert n == "fw/src/model_data.cc" and got == data and peak < 4 * len(data), peak
+    monkeypatch.setattr(carray, "MAX_MODEL_BYTES", 1024 * 1024)
+    with pytest.raises(modelinfo.ModelReadError, match="model_data.cc: its C array holds more than 1 MB"):
+        read_model(str(fw))
+
+
 def test_model_size_limit_is_the_services(tmp_path):
     big = tmp_path / "big.tflite"
     with open(big, "wb") as f:

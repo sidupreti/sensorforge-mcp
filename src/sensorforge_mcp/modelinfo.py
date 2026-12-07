@@ -6,7 +6,6 @@ Nothing here runs or loads the model.
 from __future__ import annotations
 
 import os
-import re
 import struct
 import zipfile
 from dataclasses import dataclass, field
@@ -236,18 +235,6 @@ def read_onnx_bytes(b) -> ModelInfo:
 
 # ---------------------------------------------------------------- files
 
-_HEX = re.compile(rb"0x([0-9a-fA-F]{1,2})")
-
-
-def _c_array(text: bytes) -> bytes:
-    """The bytes of the first C array in a firmware export's model_data.cc."""
-    start = text.find(b"{")
-    end = text.find(b"}", start)
-    if start < 0 or end < 0:
-        raise ModelReadError("model_data.cc holds no byte array")
-    return bytes(int(m.group(1), 16) for m in _HEX.finditer(text, start, end))
-
-
 def read_model(path: str) -> ModelInfo:
     """The inputs and outputs of a .tflite, an .onnx, or a .zip of a firmware export (its .tflite or model_data.cc)."""
     low = path.lower()
@@ -257,16 +244,15 @@ def read_model(path: str) -> ModelInfo:
             tfl = [n for n in names if n.lower().endswith(".tflite")]
             if tfl:
                 return read_tflite_bytes(z.read(min(tfl, key=lambda n: (n.count("/"), n))))
-            cc = [n for n in names if os.path.basename(n) == "model_data.cc"]
-            if cc:
-                return read_tflite_bytes(_c_array(z.read(cc[0])))
-            # a firmware project whose array is in a file of another name, or written as 32-bit words (as the service reads it)
+            # a firmware project's C array, in model_data.cc or a file of another name, as bytes or 32-bit words, read as the
+            # service reads it (12-06 review P1: a regex over the whole file, quadratic, and no size cap on the array)
             from . import carray
-            for n in sorted((n for n in names if n.lower().endswith(carray.C_EXT)),
-                            key=lambda n: ("model" not in os.path.basename(n).lower(), n)):
-                data = carray.tflite_in(z.read(n).decode("utf-8", "replace"))
-                if data is not None:
-                    return read_tflite_bytes(data)
+            try:
+                _, data = carray.zip_tflite(z, names)
+            except carray.ArrayTooLarge as e:
+                raise ModelReadError(f"{e}, larger than any model the service reads") from None
+            if data is not None:
+                return read_tflite_bytes(data)
             onx = [n for n in names if n.lower().endswith(".onnx")]
             if onx:
                 return read_onnx_bytes(z.read(onx[0]))
