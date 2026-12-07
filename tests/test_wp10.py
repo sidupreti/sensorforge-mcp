@@ -189,6 +189,34 @@ def test_c_array_check_is_fast_on_purpose_made_zips_and_reads_the_model_after_th
     assert time.process_time() - t0 < 1.0
 
 
+def test_zip_order_top_folder_and_several_models_as_the_service(tmp_path):
+    """12-06 third review: a vendored example model (lib/tflm/examples/magic_wand/...) was taken before the project's own src/model.cpp;
+    a zip whose one top folder is build/ was refused here though the service searches from that folder; two different models at the same
+    level are refused, as the service's run refuses them."""
+    from sensorforge_mcp import carray
+    from sensorforge_mcp.modelinfo import ModelReadError
+    data = open(INT8, "rb").read()
+    arr = lambda name, b: f"const unsigned char {name}[] = {{" + ", ".join(f"0x{x:02x}" for x in b) + "};\n"
+    other = b"\x1c\x00\x00\x00TFL3" + bytes(range(255, -1, -1)) * 4
+    z = tmp_path / "proj.zip"
+    with zipfile.ZipFile(z, "w") as f:
+        f.writestr("proj/lib/tflm/examples/magic_wand/magic_wand_model_data.cpp", arr("g_mw", other))
+        f.writestr("proj/src/model.cpp", arr("g_model", data))
+    with zipfile.ZipFile(z) as zz:
+        assert carray.zip_has_tflite(zz, zz.namelist()) == "proj/src/model.cpp"
+    assert read_model(str(z)).inputs[0].shape == [None, 49, 10, 1]
+    b = tmp_path / "build.zip"
+    with zipfile.ZipFile(b, "w") as f:
+        f.writestr("build/src/model_data.cc", arr("g_model", data))
+    assert files.check_model(str(b)) == str(b) and read_model(str(b)).inputs[0].shape == [None, 49, 10, 1]
+    two = tmp_path / "two.zip"
+    with zipfile.ZipFile(two, "w") as f:
+        f.writestr("proj/src/model_a.cc", arr("g_a", data))
+        f.writestr("proj/src/model_b.cc", arr("g_b", other))
+    with pytest.raises(ModelReadError, match="several different models at the same level"):
+        read_model(str(two))
+
+
 def test_c_array_check_reads_a_header_and_the_reader_holds_about_the_model(tmp_path, monkeypatch):
     """The list of every value cost ~250 bytes per model byte, and read_model had no size cap. The check before an upload reads a
     few values of each array; read_model holds about the model's own bytes, and stops at its cap with a clear error."""

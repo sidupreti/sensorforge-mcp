@@ -251,7 +251,7 @@ def read_model(path: str) -> ModelInfo:
                 _, data = carray.zip_tflite(z, names)
             except carray.ArrayTooLarge as e:
                 raise ModelReadError(f"{e}, larger than any model the service reads") from None
-            except (carray.ArrayUnreadable, carray.TooLargeToScan) as e:
+            except (carray.ArrayUnreadable, carray.SeveralModels, carray.TooLargeToScan) as e:
                 raise ModelReadError(str(e)) from None
             if data is not None:
                 return read_tflite_bytes(data)

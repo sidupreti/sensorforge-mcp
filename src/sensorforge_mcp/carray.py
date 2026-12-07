@@ -7,7 +7,10 @@ bytes of memory per model byte, and read_model had no size cap; a bounded rewrit
 every 1 KB, and missed a model in a later file once its budget ran out. Now as the service reads it: each "{" found with a plain
 search, an array's first values only for the check before an upload (zip_has_tflite, the service's WEB limits), one whole array up
 to 256 MB for read_model (zip_tflite, JOB limits); files over their own limit are left for the next one, and a search over its
-limits says so (TooLargeToScan). A zip member is read from memory when small, else from a temporary file through mmap."""
+limits says so (TooLargeToScan). A zip member is read from memory when small, else from a temporary file through mmap. 12-06 third
+review: the shallowest sources first (a vendored example model was taken for the project's own), the zip's one top folder not filtered
+as the service does not (a zip of build/ was refused), two different models at the same level refused as the service's run refuses
+them, the count limits deciding as in the service (whose time limit is a backstop of its thread's CPU)."""
 import mmap
 import os
 import re
@@ -28,8 +31,11 @@ CHUNK_TEXT = 1 << 20                        # the text of a flat block is read a
 MAX_DIGITS = 24                             # a value with more digits is no array element (and int() of a long decimal is slow)
 MAX_DEPTH = 8                               # nested braces inside an array (x[1][N] = {{...}} is 2)
 
-# a search's limits: "{" looked at and blocks ("= {") read, in one file and in all; seconds of the upload check (None: no limit)
-WEB = dict(braces=100_000, blocks=8_000, file_braces=50_000, file_blocks=1_000, seconds=0.3)
+# a search's limits: "{" looked at and blocks ("= {") read, in one file and in all; and a backstop in seconds of this thread's own CPU
+# (time.thread_time: not the folder walk, not other threads, not page faults' waits), None: none. The counts decide, the same on every
+# machine and in the MCP server's check; the backstop only bounds a machine far slower than measured (12-06 third review: a 0.3 s
+# wall-clock limit refused the ESP-IDF tree's model on an idle Mac, and anything with one busy thread beside it)
+WEB = dict(braces=100_000, blocks=8_000, file_braces=50_000, file_blocks=1_000, seconds=1.0)
 JOB = dict(braces=4_000_000, blocks=400_000, file_braces=1_000_000, file_blocks=100_000, seconds=None)
 
 # what a block's values are scanned for: braces (a nested block, the block's end), comments (skipped), numbers
@@ -50,6 +56,14 @@ class ArrayTooLarge(ValueError):
 class ArrayUnreadable(ValueError):
     """An array whose first bytes say TFL3 but which cannot be read to its end (it does not end, nests too deep, or holds something
     that is not a value)."""
+
+
+class SeveralModels(ValueError):
+    """Two different arrays that read as a .tflite at the same folder depth, the shallowest that holds one: which is meant is not said."""
+
+
+SEVERAL_MODELS = ("the C sources hold several different models at the same level ({names}): one model per zip, so that the figures are for "
+                  "the one you mean")
 
 
 class TooLargeToScan(ValueError):
@@ -136,7 +150,7 @@ class _Text:
     file of `x[]={//` with no newline cost one scan of the file per block), and none goes further than its limit (one call holds the
     GIL)."""
     def __init__(self, buf):
-        self.buf, self.n, self._last, self._close = buf, len(buf), {}, None
+        self.buf, self.n, self._last, self._close, self._open_from = buf, len(buf), {}, None, None
 
     def next(self, sub, start, limit):
         """The first sub in [start, start + limit), else -1."""
@@ -156,10 +170,21 @@ class _Text:
         return r
 
     def closes(self, pos):
-        """Whether a "}" follows pos (an array that never ends is not taken, by the upload check as by the run)."""
-        if self._close is None:
-            self._close = self.buf.rfind(b"}")
-        return pos <= self._close
+        """Whether a "}" follows pos (an array that never ends is not taken, by the upload check as by the run): searched forward from pos
+        FIND_WINDOW at a time, the answer kept (12-06 third review: one rfind over a 380 MB file held the GIL 180 ms)."""
+        if self._close is not None and pos <= self._close:
+            return True
+        if self._open_from is not None and pos >= self._open_from:
+            return False
+        s_ = pos
+        while s_ < self.n:
+            r = self.buf.find(b"}", s_, min(self.n, s_ + FIND_WINDOW))
+            if r >= 0:
+                self._close = r
+                return True
+            s_ += FIND_WINDOW
+        self._open_from = pos                      # (no "}" at or after pos)
+        return False
 
 
 class _Budget:
@@ -169,11 +194,11 @@ class _Budget:
         L = dict(limits or JOB)
         self.braces, self.blocks = L["braces"], L["blocks"]
         self.file_braces, self.file_blocks = L["file_braces"], L["file_blocks"]
-        self.deadline = time.monotonic() + L["seconds"] if L.get("seconds") else None
+        self.deadline = time.thread_time() + L["seconds"] if L.get("seconds") else None
         self.cut, self.out = [], False
 
     def late(self):
-        if self.deadline is not None and time.monotonic() > self.deadline:
+        if self.deadline is not None and time.thread_time() > self.deadline:
             self.out = True
         return self.out
 
@@ -412,10 +437,16 @@ def has_tflite_file(path, budget=None):
     return bool(_in_file(path, has_tflite, budget))
 
 
+def _depth(p):
+    return p.replace("\\", "/").count("/")
+
+
 def order(paths, size):
-    """C sources in the order they are searched: files whose name says model first, then the largest (a model's array is most of its
-    file, and usually the largest source of a firmware tree), then the shallowest."""
-    return sorted(paths, key=lambda p: ("model" not in os.path.basename(p).lower(), -size(p), p.replace("\\", "/").count("/"), p))
+    """C sources in the order they are searched: the shallowest first, and at one depth files whose name says model first, then the
+    largest (a model's array is most of its file). 12-06 third review: model-named files of any depth came first, largest first, so a
+    TensorFlow Lite Micro tree's example model (lib/tflm/examples/magic_wand/magic_wand_model_data.cpp) was taken for the project's own
+    (src/model.cpp), and a vendored test model for an application's wand_data.cc."""
+    return sorted(paths, key=lambda p: (_depth(p), "model" not in os.path.basename(p).lower(), -size(p), p))
 
 
 TOO_LARGE_TO_SCAN = ("the C sources are too many or too large to find the model's array in ({why}): give only the folder that holds the "
@@ -457,11 +488,25 @@ def _member(z, name, read, budget):
             mm.close()
 
 
+def _root(names):
+    """The zip's one top folder, which the service unpacks into and searches from (service.runner.single_root), else "": it is not
+    filtered (a zip of a folder named build/ was refused here and taken there)."""
+    tops = {n.replace("\\", "/").split("/", 1)[0] for n in names if n and not n.startswith(".")}
+    if len(tops) != 1:
+        return ""
+    top = next(iter(tops))
+    return top + "/" if any(n.replace("\\", "/").startswith(top + "/") for n in names) else ""
+
+
 def sources_in_zip(names, z=None):
-    """The C sources among a zip's names, in the order the service reads them (files whose name says model first, then the largest),
-    leaving out the folders the service leaves out (build/, node_modules/, hidden ones, ...)."""
+    """The C sources among a zip's names, in the order the service reads them (order(): the shallowest first, at one depth files whose
+    name says model first, then the largest), leaving out the folders the service leaves out (build/, node_modules/, hidden ones, ...)
+    below the zip's one top folder."""
+    root = _root(names)
+
     def kept(n):
-        parts = n.replace("\\", "/").split("/")
+        rel = n.replace("\\", "/")[len(root):] if root and n.replace("\\", "/").startswith(root) else n.replace("\\", "/")
+        parts = rel.split("/")
         return (n.lower().endswith(C_EXT) and not parts[-1].startswith("._")
                 and not any(p_.startswith(".") or p_ in SKIP_DIRS for p_ in parts[:-1]))
     size = (lambda n: z.getinfo(n).file_size) if z is not None else (lambda n: 0)
@@ -470,7 +515,7 @@ def sources_in_zip(names, z=None):
 
 def zip_has_tflite(z, names, limits=None):
     """The first C source of a zip whose array reads as a .tflite at its start (its first values only, a "}" after it), or None.
-    TooLargeToScan when the service's limits (WEB, without its time limit: the count is what decides here) ran out first."""
+    TooLargeToScan when the service's count limits (WEB; its time limit is a backstop of its own) ran out first."""
     budget = _Budget(limits or dict(WEB, seconds=None))
     for n in sources_in_zip(names, z):
         if _member(z, n, has_tflite, budget):
@@ -483,11 +528,14 @@ def zip_has_tflite(z, names, limits=None):
 
 
 def zip_tflite(z, names, limits=None):
-    """(name, bytearray) of the first C source of a zip holding a .tflite array, or (None, None). ArrayTooLarge past MAX_MODEL_BYTES;
-    ArrayUnreadable when the only arrays that start like a model cannot be read; TooLargeToScan when the limits ran out first."""
+    """(name, bytearray) of the first C source of a zip holding a .tflite array, or (None, None). SeveralModels when another source at
+    the same depth holds a different one (as the service's run); ArrayTooLarge past MAX_MODEL_BYTES; ArrayUnreadable when the only
+    arrays that start like a model cannot be read; TooLargeToScan when the limits ran out first."""
     budget = _Budget(limits or JOB)
-    unreadable = None
+    unreadable, found = None, None
     for n in sources_in_zip(names, z):
+        if found is not None and _depth(n) > _depth(found[0]):
+            break
         try:
             data = _member(z, n, tflite_in, budget)
         except ArrayTooLarge as e:
@@ -495,10 +543,14 @@ def zip_tflite(z, names, limits=None):
         except ArrayUnreadable as e:
             unreadable = unreadable or ArrayUnreadable(f"{os.path.basename(n)}: {e}")
             continue
-        if data is not None:
-            return n, data
+        if data is not None and found is None:
+            found = (n, data)
+        elif data is not None and data != found[1]:
+            raise SeveralModels(SEVERAL_MODELS.format(names=f"{os.path.basename(found[0])}, {os.path.basename(n)}"))
         if budget.out:
             break
+    if found is not None:
+        return found
     if unreadable is not None:
         raise unreadable
     if budget.out or budget.cut:

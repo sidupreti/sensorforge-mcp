@@ -30,7 +30,9 @@ Planned as 0.1.1; not released (the version number and the PyPI release wait for
   each array for the check before an upload and one whole array, up to 256 MB, for the model's inputs and outputs. The
   check stays within the service's own limits (a zip of sources too large to search is said so before the upload, never
   "holds no model"), reads the largest sources first, leaves out build/, node_modules/ and hidden folders as the service
-  does, and takes `= /* comment */ {` and a long comment at an array's start.
+  does, and takes `= /* comment */ {` and a long comment at an array's start. The shallowest sources are searched first
+  (a vendored example model was taken for the project's own), a zip's one top folder is not filtered (a zip of `build/`
+  was refused), and two different models at the same level are refused as the service refuses them.
 - After a thorough run that found no model within every limit, the next step no longer suggests `effort='thorough'`.
 - `optimize` with a zip of images and a float model (every `.onnx`, a float `.tflite`) stops before the upload when
   `image_scaling` is `auto`, and says which values to pass; the service used to end such a run "not supported".
