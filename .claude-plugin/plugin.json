@@ -1,7 +1,7 @@
 {
   "name": "sensorforge-optimizer",
   "displayName": "SensorForge Optimizer",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Shrink trained .tflite and ONNX models to fit edge devices: check the fit, cut SRAM and flash within your accuracy limit, and unpack the result into your project, with every figure measured by running the file.",
   "author": { "name": "EdgeForge LLC", "url": "https://sensorforge.dev/optimize" },
   "homepage": "https://github.com/sidupreti/sensorforge-mcp#readme",

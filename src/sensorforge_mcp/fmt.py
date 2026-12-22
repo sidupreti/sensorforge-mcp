@@ -6,8 +6,35 @@ import time
 KIND = {"fit": "Check fit", "lossless": "Lossless", "optimize": "Optimize"}
 FINAL = ("done", "failed", "stopped", "unsupported", "refused")
 MAX_LINE = 400
-# how long a run usually takes once it starts (the service's time budgets: quick 15 minutes, thorough 180)
-USUAL = {"fit": "seconds", "lossless": "under a minute", "quick": "about 15 minutes", "thorough": "up to about 3 hours"}
+# the longest an Optimize run may take once it starts, in minutes: the service's own limits (its /api/me "limits.minutes"; quick 30 and
+# thorough 225 in the 12-22 release). Waiting in line comes on top.
+LIMIT_MIN = {"quick": 30, "thorough": 225}
+
+
+def span(minutes):
+    """A limit in minutes in words, rounded up to 5 minutes, as the service's page says it: 225 -> "3 hours 45 minutes"."""
+    n = -(-int(minutes) // 5) * 5
+    h, m = divmod(n, 60)
+    return " ".join(x for x in [f"{h} hour{'' if h == 1 else 's'}" if h else "", f"{m} minutes" if m else ""] if x)
+
+
+def run_length(mode, minutes=None):
+    """How long an Optimize run takes, in the page's words (quick: about 15 minutes for small models; thorough: several hours on many
+    models), up to the service's limit: minutes when the service said it (/api/me), else LIMIT_MIN."""
+    cap = minutes or LIMIT_MIN.get(mode)
+    most = f", up to about {span(cap)}" if cap else ""
+    return ("several hours on many models" if mode == "thorough" else "about 15 minutes for small models, longer for larger ones") + most
+
+
+def limits_minutes(me):
+    """The service's run-length limits from /api/me ({"quick": 30, "thorough": 225}), or {} when it does not say."""
+    lim = (me or {}).get("limits") if isinstance((me or {}).get("limits"), dict) else {}
+    mins = lim.get("minutes") if isinstance(lim.get("minutes"), dict) else {}
+    return {k: v for k, v in mins.items() if isinstance(v, (int, float)) and v > 0}
+
+
+# how long a run usually takes once it starts
+USUAL = {"fit": "seconds", "lossless": "under a minute", "quick": run_length("quick"), "thorough": run_length("thorough")}
 
 
 def is_final(j):
@@ -229,6 +256,12 @@ def result(j, targets=None, max_notes=3):
             out += fit_notes(s.get("rows") or [])
     else:
         out.append(f"Verdict: {v or 'no result'}")
+        if s.get("headline"):           # the closest result and what it misses, in words (a run that met no limit)
+            out.append(clip(s["headline"], 300))
+        goal_words = [clip(it.get("words"), 300) for it in ((s.get("goals") or {}).get("items") or [])
+                      if isinstance(s.get("goals"), dict) and isinstance(it, dict) and it.get("words")]
+        if goal_words:
+            out.append("Your targets:\n" + "\n".join(f"- {w}" for w in goal_words))
         b, a = s.get("before") or {}, s.get("after") or {}
         vals = [b.get("ram"), a.get("ram"), b.get("flash"), a.get("flash"), b.get("accuracy"), a.get("accuracy")]
         if any(x is not None for x in vals):
@@ -252,6 +285,9 @@ def result(j, targets=None, max_notes=3):
                 rows.append([name + (f" ({where})" if where else ""), pct(b.get("accuracy")), pct(a.get("accuracy")), d])
             out.append(table(["", label, "After", "Change"], rows))
             out.append(sram_note(s))
+    opts = options_table(j)
+    if opts:
+        out.append(opts)
     changes = [clip(c) for c in s.get("changes") or []]
     if changes:
         out.append("What changed:\n" + "\n".join(f"- {c}" for c in changes[:6]))
@@ -265,6 +301,23 @@ def result(j, targets=None, max_notes=3):
         more = f"\n- ... and {len(warns) - max_notes} more in the report (get_report)" if len(warns) > max_notes else ""
         out.append("Notes:\n" + "\n".join(f"- {w}" for w in warns[:max_notes]) + more)
     return "\n".join(out)
+
+
+def options_table(j):
+    """The run's other options (files it also measured on your test data, each with what it misses), as a table, or ""."""
+    s = j.get("summary") or {}
+    opts = [o for o in s.get("options") or [] if isinstance(o, dict) and o.get("n") is not None]
+    if not opts:
+        return ""
+    metric = {"output fidelity": "Output fidelity", "macro F1": "Macro F1"}.get(opts[0].get("metric"), "Accuracy")
+    npu = opts[0].get("memory_basis") == "vela"
+    rows = [[f"Option {o['n']}", kb(o.get("ram")), kb(o.get("flash")), "not measured" if o.get("accuracy") is None else pct(o.get("accuracy")),
+             clip(o.get("miss"), 200) + (f" Inputs and outputs differ from your file's: {clip('; '.join(o['differences']), 150)}."
+                                         if o.get("differences") else "")] for o in opts]
+    can = j.get("may_download") is not False and any(o.get("has_download") for o in opts)
+    tail = (f"\ndownload(\"{j.get('id')}\", option=N) unpacks one of them." if can else "")
+    return ("Other options" + (f" ({clip(s['options_intro'], 200)})" if s.get("options_intro") else "") + ":\n"
+            + table(["", "NPU SRAM" if npu else "SRAM", "Flash", metric, "What it misses"], rows) + tail)
 
 
 def next_step(j, downloaded=False):

@@ -551,3 +551,69 @@ async def test_optimize_says_how_long_a_thorough_run_takes(service, project, tmp
         blob = " ".join(x.description + str(x.input_schema) for x in tools.values()) + (c.instructions or "")
     assert not r.is_error and "up to about 3 hours" in t and "up to an hour" not in t, t
     assert "up to an hour" not in blob and "5-60 minutes" not in blob and "5–60" not in blob
+
+
+# ---------------------------------------------------------------- 0.2.0: the API's other fields and options
+
+async def test_optimize_time_target_and_zero_255(service, project, tmp_path):
+    z = project / "images255.zip"
+    with zipfile.ZipFile(z, "w") as f:
+        for c in "abcd":
+            for i in range(25):
+                f.writestr(f"images/{c}/{i}.jpg", b"\xff\xd8\xff")
+    n = len(service.fake.uploads)
+    async with client(service, tmp_path) as c:
+        r, t = await call(c, "optimize", {"model_path": str(project / "model.tflite"), "data_path": str(z), "chip": "nrf54l15",
+                                          "image_scaling": "0..255", "time_ms": 20, "clock_mhz": 128, "effort": "thorough"})
+    assert not r.is_error, t
+    f = service.fake.uploads[n]["fields"]
+    assert f["norm"] == "zero_255" and f["target_ms"] == "20" and f["clock_mhz"] == "128"
+    assert "up to about 3 hours 45 minutes" in t
+
+
+async def test_optimize_refuses_a_time_target_where_the_chip_takes_none(service, project, tmp_path):
+    n = len(service.fake.uploads)
+    base = {"model_path": str(project / "model.tflite"), "data_path": str(project / "data.npz")}
+    async with client(service, tmp_path) as c:
+        r1, t1 = await call(c, "optimize", dict(base, chip="riscv-512k", time_ms=10))
+        r2, t2 = await call(c, "optimize", dict(base, chip="nrf54l15", clock_mhz=64))
+    assert r1.is_error and "takes no time-per-inference target" in t1 and "Cortex-M33" in t1
+    assert r2.is_error and "clock_mhz goes with a time_ms target" in t2
+    assert len(service.fake.uploads) == n
+
+
+async def test_list_chips_marks_time_targets(service, tmp_path):
+    async with client(service, tmp_path) as c:
+        r, t = await call(c, "list_chips")
+    line = next(l for l in t.splitlines() if l.startswith("- nrf54l15"))
+    assert "time_ms" in line
+    assert "time_ms" not in next(l for l in t.splitlines() if l.startswith("- riscv-512k"))
+
+
+async def test_other_options_listed_and_downloaded(service, project, tmp_path):
+    shutil.copy(TINY, project / "opts_model.tflite")
+    async with client(service, tmp_path) as c:
+        r, t = await call(c, "optimize", {"model_path": str(project / "opts_model.tflite"), "data_path": str(project / "data.npz"),
+                                          "chip": "nrf54l15"})
+        rid = re.search(r"run ([0-9a-f]{16})", t).group(1)
+        r, t = await call(c, "wait_for_run", {"run_id": rid, "max_wait_s": 10})
+        assert "Other options" in t and "| Option 1 |" in t and "| Option 2 |" in t and f'download("{rid}", option=N)' in t, t
+        r, t = await call(c, "download", {"run_id": rid, "option": 2})
+        assert r.is_error and "no option 2 to download" in t and "its options: 1" in t
+        r, t = await call(c, "download", {"run_id": rid, "option": 1})
+        assert not r.is_error, t
+    dest = project / "sensorforge" / f"{rid}-option_1"
+    assert (dest / "optimized_tflm.tflite").is_file() and (dest / "c" / "model_data.cc").is_file()
+    assert not (dest / "report.md").exists()
+    assert service.fake.options_asked[-1] == "1"
+
+
+async def test_submit_message_uses_the_services_limits(service, project, tmp_path):
+    service.fake.limits = dict(model_mb=100, data_mb=500, minutes=dict(quick=30, thorough=338))
+    try:
+        async with client(service, tmp_path) as c:
+            r, t = await call(c, "optimize", {"model_path": str(project / "model.tflite"), "data_path": str(project / "data.npz"),
+                                              "chip": "nrf54l15", "effort": "thorough"})
+    finally:
+        service.fake.limits = None
+    assert not r.is_error and "up to about 5 hours 40 minutes" in t, t

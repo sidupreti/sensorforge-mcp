@@ -28,8 +28,9 @@ a TensorFlow Lite Micro model (and its C sources) that needs less SRAM and flash
 Every figure is measured by running the file.
 
 Typical flow: list_chips -> check_fit (seconds) -> lossless (under a minute, no data, outputs identical) -> check_data
-(local) -> optimize (needs data; quick about 15 minutes, thorough up to about 3 hours, plus any time waiting in line) ->
-wait_for_run (call again while it says still running) -> download.
+(local) -> optimize (needs data; quick about 15 minutes for small models, up to about 30; thorough several hours on many
+models, up to about 3 hours 45 minutes; plus any time waiting in line) -> wait_for_run (call again while it says still
+running) -> download. For the best result use effort='thorough' with a good amount of labelled data.
 Paths may be relative to the working directory or start with ~. Needs SENSORFORGE_API_KEY."""
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True)
@@ -43,7 +44,8 @@ MAX_WAIT_S = 600
 MAX_CHIPS = 8
 DEFAULT_CHIP = "cortex-m-cmsis"     # check_fit without chips: a generic Arm Cortex-M
 REPORT_MAX_CHARS = 40_000
-NORM = {"auto": None, "0..1": "zero_one", "-1..1": "minus_one_one", "imagenet": "imagenet"}
+# the service's Images setting (its form field norm): how a float model's input pixels were scaled in training
+NORM = {"auto": None, "0..1": "zero_one", "-1..1": "minus_one_one", "0..255": "zero_255", "imagenet": "imagenet"}
 
 
 class RunBook:
@@ -262,14 +264,20 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         book.add(r["id"], model, kind)
         return r
 
-    async def download_into(j, folder=None, overwrite=False):
+    async def download_into(j, folder=None, overwrite=False, option=None):
         rid = j["id"]
         if j.get("status") != "done":
             raise ServiceError(f"Run {rid} is {j.get('status')}, so there is nothing to download yet"
                                + ("; wait_for_run first." if j.get("status") not in fmt.FINAL else "."))
         if j.get("kind") == "fit":
             raise ServiceError("Check fit gives figures, not a model; lossless or optimize give a model to download.")
-        if not j.get("has_download"):
+        if option is not None:
+            opts = {o.get("n"): o for o in (j.get("summary") or {}).get("options") or [] if isinstance(o, dict)}
+            if option not in opts or not opts[option].get("has_download"):
+                have = ", ".join(str(n) for n, o in sorted(opts.items()) if o.get("has_download"))
+                raise ServiceError(f"Run {rid} has no option {option} to download" + (f" (its options: {have})." if have else
+                                                                                      " (it lists no other options)."))
+        elif not j.get("has_download"):
             raise ServiceError(f"Run {rid} produced no model to download (verdict: {j.get('verdict') or 'none'}); only a "
                                "PASS gives one. run_status shows why.")
         if j.get("may_download") is False:
@@ -282,7 +290,7 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
             base = os.path.dirname(m) if m and os.path.isdir(os.path.dirname(m)) else os.getcwd()
             if base == os.path.abspath(os.sep) or not os.access(base, os.W_OK):
                 base = os.path.expanduser("~")      # a client started from / (some desktop apps): the home folder
-            dest = os.path.join(base, "sensorforge", rid)
+            dest = os.path.join(base, "sensorforge", rid if option is None else f"{rid}-option_{option}")
         if os.path.isfile(dest):
             raise ServiceError(f"{dest} is a file; pass a folder.")
         if os.path.isdir(dest) and os.listdir(dest) and not overwrite:
@@ -293,7 +301,7 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         fd, tmp = tempfile.mkstemp(prefix=f".sensorforge-{rid}-", suffix=".part", dir=parent)
         os.close(fd)
         try:
-            got = await svc.download(rid, tmp)
+            got = await svc.download(rid, tmp, option)
             with open(tmp, "rb") as f:
                 magic = f.read(4)
             if magic == b"PK\x03\x04":
@@ -313,7 +321,7 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         finally:
             if os.path.exists(tmp):
                 os.remove(tmp)
-        if not any(os.path.basename(w).lower() in ("report.md", "lossless.md") for w in written) and j.get("has_report"):
+        if option is None and not any(os.path.basename(w).lower() in ("report.md", "lossless.md") for w in written) and j.get("has_report"):
             try:
                 text = await svc.report(rid)
                 with open(os.path.join(dest, "report.md"), "w", encoding="utf-8") as f:
@@ -346,7 +354,8 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
             budget = (f"{t['ram_kb']:g} KB SRAM, {t['flash_kb']:g} KB flash" if t.get("ram_kb") and t.get("flash_kb")
                       else "set your own budget")
             desc = _first_sentence(t.get("description") or "")
-            lines.append(f"- {t['name']}{' (NPU)' if t.get('npu') else ''}: {budget}. {desc}")
+            extra = " Takes a time-per-inference target (time_ms)." if t.get("time_target") else ""
+            lines.append(f"- {t['name']}{' (NPU)' if t.get('npu') else ''}: {budget}. {desc}{extra}")
         lines.append("Use the name as `chip`. No chip listed for your device? Pick the closest core and memory, or a "
                      "generic one, and give ram_kb / flash_kb to optimize.")
         return "\n".join(lines)
@@ -469,26 +478,49 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
                                                                    "both.")] = "ram",
         accuracy_limit: Annotated[float, Field(ge=0.1, le=20, description="How many points of accuracy the result may lose "
                                                "against your model, on the test part of the data.")] = 1.0,
-        effort: Annotated[Literal["quick", "thorough"], Field(description="'quick' (about 15 minutes) or 'thorough' (up "
-                                                              "to about 3 hours; it runs the quick search first, so a first "
-                                                              "result is ready after about 15 minutes; not on the trial).")] = "quick",
+        effort: Annotated[Literal["quick", "thorough"], Field(description="'thorough' for the best result: the longer search, "
+                                                              "which usually finds a smaller file (several hours on many models, up to "
+                                                              "about 3 hours 45 minutes; it runs the quick search first, so a first "
+                                                              "result is ready while it goes on; not on the trial). 'quick': the shorter "
+                                                              "search, for a result sooner (about 15 minutes for small models, up to "
+                                                              "about 30).")] = "quick",
         ram_kb: Annotated[float | None, Field(gt=0, le=100000, description="SRAM budget in KB (default: the chip's).")] = None,
         flash_kb: Annotated[float | None, Field(gt=0, le=100000, description="Flash budget in KB (default: the chip's).")] = None,
         output: Annotated[Literal["classes", "values"], Field(description="'classes' for class scores; 'values' for "
                                                               "detectors, autoencoders and regression (y not needed).")] = "classes",
-        image_scaling: Annotated[Literal["auto", "0..1", "-1..1", "imagenet"], Field(
-            description="Image zips only: how the model expects pixels. 'auto' = as the model says (int8 .tflite files "
-                        "carry it).")] = "auto",
+        image_scaling: Annotated[Literal["auto", "0..1", "-1..1", "0..255", "imagenet"], Field(
+            description="Image zips only: how the model's input pixels were scaled in training: '0..1', '-1..1', '0..255' "
+                        "or 'imagenet' (ImageNet mean/std). 'auto' = as the model's file says: an int8 .tflite carries it; "
+                        "a float model (every .onnx) does not, so pass one. Images are resized to the model's input by "
+                        "scaling the shorter side and cropping the centre, in RGB order. Anything else (BGR, letterbox, "
+                        "your own mean/std): send an .npz of the preprocessed inputs instead.")] = "auto",
+        time_ms: Annotated[float | None, Field(gt=0, le=1_000_000, description="A time-per-inference target in ms, on chips "
+                                               "list_chips marks as taking one. Aimed at with a margin from operator costs "
+                                               "measured on a Cortex-M33 core, not measured on your board: measure the file "
+                                               "there.")] = None,
+        clock_mhz: Annotated[float | None, Field(ge=16, le=400, description="The core's clock in MHz for time_ms (default: the "
+                                                 "chip's).")] = None,
+
         check_first: Annotated[bool, Field(description="Run the local data check first and stop on problems.")] = True,
         ctx: Context = None,
     ) -> str:
-        """Find the smallest model for the chip within your accuracy limit, retrained on your data. Runs on the service
-        for about 15 minutes (quick) or up to about 3 hours (thorough), plus any time waiting in line, so this returns
-        right away with the run id and its place in the queue: then call wait_for_run(run_id) (again while it says still
-        running), and download(run_id) when it passes."""
+        """Find the smallest model for the chip within your accuracy limit, retrained on your data. For the best result
+        use effort='thorough' and a good amount of labelled data (a few hundred samples per class at least; more helps
+        keep your accuracy). Runs on the service for about 15 minutes for small models (quick) or several hours
+        (thorough), plus any time waiting in line, so this returns right away with the run id and its place in the
+        queue: then call wait_for_run(run_id) (again while it says still running), and download(run_id) when it
+        passes. ram_kb / flash_kb / time_ms are goals: a run that cannot meet one within the accuracy limit still ends
+        with the closest file and says what it missed."""
         model = await model_file(model_path)
         data = files.check_data_file(data_path)
         chip = await check_chip(chip)
+        if clock_mhz is not None and time_ms is None:
+            raise ToolError("Not submitted: clock_mhz goes with a time_ms target.")
+        if time_ms is not None:
+            t_ = next((t for t in await targets() if t.get("name") == chip), {})
+            if t_ and not t_.get("time_target", False):
+                raise ToolError(f"Not submitted: {chip} takes no time-per-inference target. "
+                                + (t_.get("time_why") or "list_chips marks the chips that do."))
         if image_scaling == "auto" and data.lower().endswith(".zip"):
             need = await anyio.to_thread.run_sync(datacheck.scaling_needed, model, data)
             if need:
@@ -499,9 +531,10 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
                 raise ToolError("Not submitted: the local data check found problems (no run was used).\n"
                                 + rep.text(os.path.basename(data), os.path.basename(model))
                                 + "\nFix them and call optimize again (check_first=False sends the data anyway).")
-        await preflight("optimize", effort, model=model)
+        me = await preflight("optimize", effort, model=model)
         fields = dict(minimize=minimize, max_drop=f"{accuracy_limit:g}", effort=effort, task="dense" if output == "values" else "auto",
                       ram_kb=f"{ram_kb:g}" if ram_kb else None, flash_kb=f"{flash_kb:g}" if flash_kb else None,
+                      target_ms=f"{time_ms:g}" if time_ms else None, clock_mhz=f"{clock_mhz:g}" if time_ms and clock_mhz else None,
                       norm=NORM.get(image_scaling) if data.lower().endswith(".zip") else None)     # images only
         size = os.path.getsize(data)
         r = await upload("optimize", chip, model, data, fields, ctx)
@@ -511,7 +544,9 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
             f"{accuracy_limit:g} point{'s' if accuracy_limit != 1 else ''}, {effort} effort "
             f"({fmt.kb(size) if size < 2**20 else f'{size / 2**20:.1f} MB'} of data uploaded).",
             f"Status: {r.get('status', 'queued')}{', ' + fmt.ordinal(pos) + ' in line' if pos else ''}. "
-            f"{'Quick runs take about 15 minutes' if effort == 'quick' else 'Thorough runs take up to about 3 hours, with a first result (the quick search) after about 15 minutes'}"
+            f"{'A quick run takes ' if effort == 'quick' else 'A thorough run takes '}"
+            f"{fmt.run_length(effort, fmt.limits_minutes(me).get(effort))}"
+            + ("; a first result (the quick search it does first) shows while it goes on" if effort == "thorough" else "")
             + (", once the runs ahead of it are done." if pos else "."),
             f"Next: wait_for_run(\"{r['id']}\"); call it again while it says still running. Then download(\"{r['id']}\")."])
 
@@ -533,9 +568,10 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         ctx: Context = None,
     ) -> str:
         """Wait for a run to finish, checking about every 10 seconds and reporting progress. Returns the final result
-        (verdict and before -> after figures), or 'still running, call again' when max_wait_s is up: then call
-        wait_for_run again. Optimize runs take about 15 minutes (quick) or up to about 3 hours (thorough), so expect
-        several calls. A thorough run shows its first result (the quick search it does first) while it goes on."""
+        (verdict and before -> after figures, and any other options the run measured), or 'still running, call again'
+        when max_wait_s is up: then call wait_for_run again. Optimize runs take about 15 minutes for small models
+        (quick, up to about 30) or several hours (thorough, up to about 3 hours 45 minutes), so expect several calls. A
+        thorough run shows its first result (the quick search it does first) while it goes on."""
         jobs, finished = await wait([run_id], max_wait_s, ctx, "run")
         j = jobs[0]
         text = fmt.job_text(j, await targets())
@@ -558,14 +594,19 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
     async def download(
         run_id: Annotated[str, Field(description="The run id of a lossless or optimize run that passed.")],
         folder: Annotated[str | None, Field(description="Where to unpack. Default: <the model's folder>/sensorforge/<run "
-                                                        "id>/ (the working directory's when the model is unknown).")] = None,
+                                                        "id>/ (<run id>-option_<n>/ for an option; the working directory's "
+                                                        "when the model is unknown).")] = None,
         overwrite: Annotated[bool, Field(description="Replace files already in the folder.")] = False,
+        option: Annotated[int | None, Field(ge=1, le=100, description="One of the run's other options (run_status and "
+                                                                      "wait_for_run list them, each with what it misses). "
+                                                                      "Default: the run's own result.")] = None,
     ) -> str:
         """Download a finished run's result and unpack it into the project: the model for TensorFlow Lite Micro, its C
-        sources (c/: the model as a C array, the operator list, integration notes) and the report. Refuses to write
-        into a folder that is not empty unless overwrite=True. Returns each file and what it is for."""
+        sources (c/: the model as a C array, the operator list, integration notes) and the report. With option=N, one
+        of the other files the run measured instead. Refuses to write into a folder that is not empty unless
+        overwrite=True. Returns each file and what it is for."""
         j = await svc.job(run_id)
-        dest, written = await download_into(j, folder, overwrite)
+        dest, written = await download_into(j, folder, overwrite, option)
         return listing(dest, written) + "\n" + fmt.next_step(j, downloaded=True)
 
     @mcp.tool(title="List runs", annotations=READ_ONLY, structured_output=False)
@@ -699,9 +740,10 @@ def _prompt_text(model_path, chip, data_path):
 2. lossless(model_path, chip): less SRAM and flash with identical outputs; it unpacks the files into the project.
    If that already fits with room to spare, stop and report.
 3. check_data(model_path, data_path): fix every problem it lists before going on.
-4. optimize(model_path, data_path, chip, minimize="ram" or "flash", accuracy_limit=1.0): it returns a run id.
-5. wait_for_run(run_id): call it again each time it says still running (quick runs take about 15 minutes, thorough
-   ones up to about 3 hours).
+4. optimize(model_path, data_path, chip, minimize="ram" or "flash", accuracy_limit=1.0, effort="thorough" where the
+   plan has it, for the best result): it returns a run id.
+5. wait_for_run(run_id): call it again each time it says still running (quick runs take about 15 minutes for small
+   models, up to about 30; thorough ones several hours, up to about 3 hours 45 minutes).
 6. On PASS, download(run_id); on a refusal, tell me which limit to loosen.
 Finish with a short table: SRAM, flash and accuracy before and after, the files written, and how to build them in."""
 

@@ -3,22 +3,39 @@
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project uses [semantic versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.0] - not released
 
-Planned as 0.1.1; not released (the version number and the PyPI release wait for approval).
+Not released yet: the PyPI and MCP Registry release waits for approval. Takes in the fixes once planned as 0.1.1.
+
+### Added
+
+- `download(run_id, option=N)`: one of the other files a run measured (the service's "Other options", each with what
+  it misses), unpacked into `<model folder>/sensorforge/<run id>-option_<n>/`.
+- `run_status` and `wait_for_run` list a result's other options, the closest result's headline when a target was
+  missed, and the run's targets in the service's words.
+- `optimize`: `image_scaling="0..255"` (pixels 0..255, the service's "pixels 0..255"), and a time-per-inference
+  goal, `time_ms` with `clock_mhz`, on the chips `list_chips` marks as taking one.
+- README: the HTTP API with curl (submit, status, report, download), how images are read (RGB, shorter side scaled
+  and the centre cropped), the `.npz` route for any other preprocessing, and what a download holds.
+
+### Changed
+
+- Run lengths as the service states them: quick about 15 minutes for small models, up to about 30; thorough several
+  hours on many models, up to about 3 hours 45 minutes; the submit message reads the service's own limits when it
+  sends them. Thorough is named as the setting for the best result.
 
 ### Fixed
 
-- Run lengths: a thorough run takes up to about 3 hours (the service's thorough budget is 180 minutes), not "up to an
-  hour"; quick runs about 15 minutes; both plus any time waiting in line. A running thorough run's status no longer says
-  "up to an hour" after its first hour.
+- Run lengths: a thorough run is no longer said to take "up to an hour"; a running thorough run's status no longer
+  says so after its first hour.
 - A thorough run's first result (the quick search it does first) is shown while the run goes on, and `stop_run` says that
   stopping keeps it; `wait_for_run` waits until the service has recorded such a stop instead of reporting "stopped".
 - SRAM notes name the build the service measured on (a Cortex-M4 / M33 / M7 build with CMSIS-NN, or 32-bit RISC-V), as the
   page does. Every result used to say "a 64-bit build: a 32-bit chip needs somewhat less", Cortex-M33 measurements on
   the default chip included.
 - An SRAM figure the service could not measure is not shown ("not measured"), in results and in a thorough run's first
-  result; an NPU result's SRAM and flash are labelled as Arm Vela's plan, not as TensorFlow Lite Micro measurements.
+  result; an NPU result's SRAM and flash are labelled as the NPU compiler's plan, not as TensorFlow Lite Micro
+  measurements.
 - Zips the service takes are no longer refused before the upload: an `.onnx` with the `.onnx.data` weights file its
   export wrote, and a firmware project whose model array is in a file not named `model_data.cc` (or written as 32-bit
   words).

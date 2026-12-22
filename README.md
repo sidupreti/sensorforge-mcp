@@ -12,8 +12,11 @@ with your API key, and writes the results next to your model. The optimizer itse
 
 ## Get an API key
 
-Sign in at <https://sensorforge.dev/optimize/app> and create a key under **API keys**. Keys start with `sfk_`. Keep it
-out of your repository: pass it as an environment variable, as in the configurations below.
+Sign in at <https://sensorforge.dev/optimize/app> and create a key under **API keys** (a name is optional; press
+**Create key**, then **Copy**: the key is shown once). Keys start with `sfk_`. A key acts as you, on your account's plan:
+it runs Check fit, Lossless and Optimize and reads their results; it cannot make keys or change billing. Keep it out of
+your repository: pass it as an environment variable, as in the configurations below. If one leaks, revoke it on the same
+page.
 
 ## Install
 
@@ -70,8 +73,9 @@ Restart the client (or reload its MCP servers), then ask it to list the SensorFo
 
 - "Will `models/kws.tflite` fit on an nRF54L15? Check it with SensorForge."
 - "Run SensorForge lossless on `models/kws.tflite` for the nrf5340 and put the C files in `firmware/model/`."
-- "Optimize `models/kws.tflite` for the esp32s3 with `data/kws.npz`: least SRAM, at most 1 point of accuracy lost.
-  Check the data first."
+- "Optimize `models/kws.tflite` for the esp32s3 with `data/kws.npz`: least SRAM, at most 1 point of accuracy lost,
+  thorough. Check the data first."
+- "Optimize `models/classifier.onnx` for the nrf54l15 with `data/images.zip`; it was trained on ImageNet mean/std."
 - "What's left on my SensorForge account today?"
 
 The server also has a prompt, `fit_model_to_chip`, that walks the agent through every step (in Claude Code:
@@ -86,29 +90,48 @@ project so any agent knows the flow.
 | `check_fit` | Does the model run on a chip, and in how much SRAM and flash? Seconds; no data. |
 | `lossless` | Less SRAM and flash, outputs bit-identical to yours; no data. Waits, downloads and unpacks. |
 | `check_data` | Checks your data file against the model, locally. Nothing is uploaded. |
-| `optimize` | The smallest model within your accuracy limit, retrained on your data. Returns a run id at once (quick about 15 min, thorough up to about 3 h). |
+| `optimize` | The smallest model within your accuracy limit, retrained on your data. Returns a run id at once. `effort`: `thorough` for the best result (several hours on many models, up to about 3 hours 45 minutes) or `quick` (about 15 minutes for small models, up to about 30). Optional goals: `ram_kb`, `flash_kb`, and `time_ms` (with `clock_mhz`) on the chips `list_chips` marks. |
 | `wait_for_run` | Waits for a run (up to 10 minutes per call) and returns the result; call again while it says still running. |
-| `run_status` | A run's state now: place in the queue, running, or the verdict with before → after figures. |
-| `download` | Unpacks a finished run into `<model folder>/sensorforge/<run id>/` and says what each file is for. |
+| `run_status` | A run's state now: place in the queue, running, or the verdict with before → after figures and any other options the run measured. |
+| `download` | Unpacks a finished run into `<model folder>/sensorforge/<run id>/` and says what each file is for. `option=N` takes one of the run's other options instead. |
 | `get_report` | The run's full report (markdown). |
 | `list_runs` | Your recent runs. |
 | `stop_run` | Stops a queued or running run. A thorough run stopped after its first result (its quick search) keeps that result. |
 | `account` | Your plan, this month's usage, and the runs left today. |
 
-What a download holds:
+**For the best result**, run `optimize` with `effort="thorough"` and a good amount of labelled data: a few hundred
+samples per class is enough to measure accuracy; a thousand or more per class, if you have them, gives the retraining
+more to learn from and judges your accuracy limit more precisely. Thorough runs the quick search first, so a first
+result shows while it goes on. Quick is for a sooner answer, and for plans without thorough runs.
 
-- the model for TensorFlow Lite Micro (`optimized_tflm.tflite` or `model_lossless.tflite`), the file to deploy;
-- sometimes the same model as desktop LiteRT loads it, for checking it on a PC;
+What a download holds (the report's "Which file to use" line names the files in yours):
+
+- the model for TensorFlow Lite Micro (`optimized_tflm.tflite`, or `<model>_lossless.tflite` from `lossless`), the file
+  to deploy;
 - `c/`: `model_data.cc` / `model_data.h` (the model as a C array), `model_ops.h` (the operators to register, the
-  input and output scale and zero point, the tensor arena size) and `INTEGRATION.md` (how to build it in);
+  input and output scale and zero point, the tensor arena size) and `INTEGRATION.md` (how to build it in); when the
+  file uses SensorForge's operator library, its C file is in `c/` too and the firmware compiles it in (the report says
+  which file);
+- when it does, the same model with TensorFlow Lite Micro's own operators only (`*_standard_ops.tflite`, sources in
+  `c_standard_ops/`), and a `*_for_converters.tflite` for vendor converters and desktop LiteRT;
+- sometimes `c_no_interpreter/`: the same model as C++ with no interpreter, when that passed its check;
 - the report (`report.md` or `lossless.md`).
+
+On the trial plan the results and the report are shown, and downloads come with the paid plans.
 
 ## Data for optimize
 
 **Images**: a `.zip` of folders, one per class, holding JPEG or PNG files (`person/`, `no_person/`, ...). Folder names
 in alphabetical order map to the model's outputs 0, 1, 2, ... To fix the test set yourself, put `train/` and `test/`
-folders in the zip, each with the class folders. A float model (every `.onnx`, a `.tflite` with a float input) does not say
-how its pixels were scaled in training: pass `image_scaling` (`0..1`, `-1..1` or `imagenet`) to `optimize`.
+folders in the zip, each with the class folders; otherwise a fifth of each class is held out as the test set. Each image
+is read in RGB order and resized to the model's input by scaling its shorter side to fit and cropping the centre.
+A float model (every `.onnx`, a `.tflite` with a float input) does not say how its pixels were scaled in training: pass
+`image_scaling` to `optimize`: `0..1`, `-1..1`, `0..255` or `imagenet` (ImageNet mean/std), whichever the model was
+trained with. An int8 `.tflite` carries its input scaling; leave `image_scaling` at `auto`.
+
+**Any other preprocessing** (BGR order, letterboxing, a squash resize, your own mean and std): preprocess the images
+yourself and send them as an `.npz`, as below. `X` is then the model's float input exactly as your pipeline feeds it
+(channels-last `(N, H, W, C)` for a `.tflite`; channels-first `(N, C, H, W)` for an `.onnx`), and `y` the class index.
 
 **Audio, sensors and anything else**: an `.npz` with `X`, the model's inputs exactly as your front end produces them
 (float32, one row per sample, in the model's input shape), and `y`, each sample's class index in the model's output
@@ -127,8 +150,37 @@ class are enough to measure accuracy; more helps the retraining. `check_data` ch
 - Model files up to 100 MB (`.tflite`, `.onnx`, a `.zip` of an `.onnx` with the `.onnx.data` weights file its export wrote, or a
   `.zip` of a firmware project whose `.cc` / `.c` / `.h` file holds the model as a C array). PyTorch and Keras files are not
   accepted: export to `.tflite` or `.onnx` first.
-- Data up to 500 MB (`.npz` or `.zip`; a zip may unpack to 2,000 MB).
+- Data up to 500 MB (`.npz` or `.zip`; a zip may unpack to 2,000 MB). A run loads at most 2 GB of it: an `.npz` as
+  float32, images as 8-bit pixels at the model's input size (about 75,000 images at 96×96 RGB, about 14,000 at 224×224).
+- An Optimize run stops at the service's limit: 30 minutes for quick, 3 hours 45 minutes for thorough (`account`
+  shows the service's figures). Time waiting in line comes on top.
 - Runs per day depend on your plan; `account` shows what is left and when the next run is free.
+
+## Without an agent: the HTTP API
+
+The tools call the service's HTTP API, which you can call yourself with the same key. The base address is
+`https://sensorforge.dev/optimize`; every call sends `Authorization: Bearer sfk_...`.
+
+```bash
+export SENSORFORGE_API_KEY=sfk_...          # from the app page, API keys
+B=https://sensorforge.dev/optimize
+# submit (the text fields first, then the files); the answer is {"id": ..., "status": "queued", "position": ...}
+curl -H "Authorization: Bearer $SENSORFORGE_API_KEY" \
+     -F kind=optimize -F target=nrf54l15 -F effort=thorough -F max_drop=1 \
+     -F model=@model.tflite -F data=@data.npz  $B/api/jobs
+curl -H "Authorization: Bearer $SENSORFORGE_API_KEY" $B/api/jobs/RUN_ID                  # status and figures (JSON)
+curl -H "Authorization: Bearer $SENSORFORGE_API_KEY" -o report.md $B/api/jobs/RUN_ID/report    # the report (markdown)
+curl -H "Authorization: Bearer $SENSORFORGE_API_KEY" -OJ $B/api/jobs/RUN_ID/download            # the result (.zip)
+```
+
+`kind` is `fit`, `lossless` or `optimize`; `target` a chip name from `GET /api/targets`. Optimize also takes `max_drop`
+(accuracy points, default 1), `effort` (`quick` or `thorough`), `minimize` (`ram`, `flash` or `both`), `task` (`auto`,
+or `dense` for models that output values), `norm` for image zips (`zero_one`, `minus_one_one`, `zero_255`,
+`imagenet`), and the goals `ram_kb`, `flash_kb`, `target_ms` and `clock_mhz`. `GET /api/me` shows the plan, the
+day's runs and the limits; `GET /api/jobs` lists runs; `POST /api/jobs/RUN_ID/stop` stops one; `GET
+/api/jobs/RUN_ID/download?option=N` takes one of a result's other options. Errors come back as `{"error": "..."}`
+with an HTTP status: 401 for a key that is not valid, 402 for something outside the plan, 422 for a setting the run
+needs, 429 for a daily limit (with `Retry-After`).
 
 ## Privacy Policy
 

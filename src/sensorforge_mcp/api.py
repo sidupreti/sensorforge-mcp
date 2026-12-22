@@ -151,7 +151,8 @@ class Service:
         elif status == 404:
             msg = {"run": "No such run on this account; list_runs shows the account's runs.",
                    "report": "This run has no report (it may still be running, or ended before writing one).",
-                   "download": "This run produced no file to download (only a PASS gives a model; see run_status)."
+                   "download": "This run produced no file to download (only a PASS gives a model; see run_status).",
+                   "option": "This run has no such option to download (run_status lists its other options)."
                    }.get(what, f"Not found: {dd or 'no such item.'}")
         elif status == 413:
             msg = f"Too large for the service: {dd or 'the upload is over its size limit.'}"      # (the service's detail names the limit)
@@ -232,16 +233,18 @@ class Service:
             raise self.error(r.status_code, _detail(r), "submit")
         return r.json()
 
-    async def download(self, run_id, dest_path) -> dict:
-        """Streams the run's download to dest_path. Returns {filename, content_type, bytes}."""
+    async def download(self, run_id, dest_path, option=None) -> dict:
+        """Streams the run's download to dest_path: its shipped result, or one of its other options (the service's
+        /download?option=N). Returns {filename, content_type, bytes}."""
         self.config.check()
         timeout = httpx.Timeout(connect=30.0, read=300.0, write=60.0, pool=30.0)
+        params = {"option": str(int(option))} if option is not None else None
         try:
             async with self._client(timeout) as c:
-                async with c.stream("GET", f"api/jobs/{_id(run_id)}/download") as r:
+                async with c.stream("GET", f"api/jobs/{_id(run_id)}/download", params=params) as r:
                     if r.status_code >= 300:
                         await r.aread()
-                        raise self.error(r.status_code, _detail(r), "download")
+                        raise self.error(r.status_code, _detail(r), "option" if option is not None else "download")
                     n = 0
                     with open(dest_path, "wb") as f:
                         async for chunk in r.aiter_bytes(1 << 20):

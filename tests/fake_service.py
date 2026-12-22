@@ -3,7 +3,8 @@
 Accounts are API keys:  sfk_team (Team plan), sfk_trial (Trial: no downloads), sfk_capped (today's cap reached),
 sfk_pending (waiting for approval). Anything else is a 401.
 A job's behaviour follows its model's file name: slow* runs for several polls, fail* fails, reject* is REJECTED,
-evil* downloads a zip with a ../ path, link* a zip with a symbolic link, bare* a bare .tflite.
+evil* downloads a zip with a ../ path, link* a zip with a symbolic link, bare* a bare .tflite, opts* passes with two other
+options (option 1 downloadable, option 2 not).
 """
 import io
 import json
@@ -23,11 +24,14 @@ from starlette.routing import Mount, Route
 TFLITE = b"\x1c\x00\x00\x00TFL3" + b"\x00" * 64
 TARGETS = [
     dict(name="nrf54l15", description="Nordic nRF54L15 (Cortex-M33 @128 MHz). TFLite Micro + CMSIS-NN.", ram_kb=150.0,
-         flash_kb=1000.0, npu=False, runtime="tflite-micro"),
+         flash_kb=1000.0, npu=False, runtime="tflite-micro", time_target=True, time_why=None, vela=False, clock_mhz=128),
     dict(name="riscv-512k", description="Generic 32-bit RISC-V MCU, 512 KB SRAM. Reference kernels.", ram_kb=384.0,
-         flash_kb=1536.0, npu=False, runtime="tflite-micro"),
+         flash_kb=1536.0, npu=False, runtime="tflite-micro", time_target=False,
+         time_why="A time per inference target is taken on Cortex-M33 chips.", vela=False),
     dict(name="cortex-m-cmsis", description="Generic Arm Cortex-M with TFLite Micro + CMSIS-NN. Set its budgets.",
-         ram_kb=None, flash_kb=None, npu=False, runtime="tflite-micro"),
+         ram_kb=None, flash_kb=None, npu=False, runtime="tflite-micro", time_target=True, time_why=None, vela=False),
+    dict(name="ethos-u55-128", description="Arm Ethos-U55 NPU (128 MACs/cycle).", ram_kb=None, flash_kb=None, npu=True,
+         runtime="tflite-micro", time_target=False, time_why="A time per inference target is taken on Cortex-M33 chips.", vela=True),
 ]
 PLANS = {"sfk_team": "team", "sfk_trial": "trial", "sfk_capped": "team", "sfk_pending": "pending"}
 
@@ -39,6 +43,7 @@ class Fake:
         self.uploads = []            # what each POST /api/jobs carried
         self.max_model = 50 * 1024 * 1024
         self.limits = None               # what /api/me says of the upload limits (the service sends them since 12-05)
+        self.options_asked = []          # each download's ?option= (None: the run's own result)
         self.slow_polls = 4
         self.flaky = 0                   # the next n run-status calls answer 503 (a deploy in progress)
         self.trial_runs_left = 7
@@ -179,7 +184,12 @@ class Fake:
                         after=dict(ram=20800, flash=33928), ram_build=None, steps=["a step"],
                         changes=["Inputs and outputs: the same as your file's."], warnings=[], advice=[], ok=True)
         ok = J["verdict"] == "PASS"
-        return dict(verdict=J["verdict"], before=dict(ram=24640, flash=47616, accuracy=0.9310, label="your file"),
+        extra = {}
+        if J["model"].startswith("opts"):
+            extra = dict(options_intro="Files this run also measured on your test data.",
+                         options=[dict(n=1, ram=12000, flash=30000, accuracy=0.9301, miss="Same outputs as your file.", download="/x/1.zip"),
+                                  dict(n=2, ram=9000, flash=20000, accuracy=0.9010, miss="2.0 points over your accuracy limit.")])
+        return dict(extra, verdict=J["verdict"], before=dict(ram=24640, flash=47616, accuracy=0.9310, label="your file"),
                     after=dict(ram=14500 if ok else None, flash=14200 if ok else None, accuracy=0.9285 if ok else None),
                     ram_measured=True, ram_build=None, task="classification", accuracy_runtime="TensorFlow Lite Micro",
                     accuracy_samples=4874, warnings=["w1", "w2", "w3", "w4"], advice=[] if ok else ["Raise the accuracy limit to 2 points."],
@@ -197,6 +207,8 @@ class Fake:
         self.advance(J)
         plan = PLANS[J["key"]]
         s = self.summary(J)
+        if s.get("options"):            # as the service sends them: outcomes, and whether each has a download (no server path)
+            s = dict(s, options=[dict({k: v for k, v in o.items() if k != "download"}, has_download=bool(o.get("download"))) for o in s["options"]])
         return JSONResponse(dict(
             id=J["id"], kind=J["kind"], mode=J["mode"], status=J["status"], position=1 if J["status"] == "queued" else None,
             model=J["model"], data=J["data"], created=J["created"], started=J["started"], finished=J["finished"],
@@ -232,6 +244,19 @@ class Fake:
             return e
         if PLANS[J["key"]] != "team":
             return self.err(402, "Downloading the optimized model is part of the paid plans; the trial shows the full report.")
+        opt = request.query_params.get("option")
+        self.options_asked.append(opt)
+        if opt is not None:
+            o = next((o for o in self.summary(J).get("options") or [] if str(o["n"]) == opt and o.get("download")), None)
+            if o is None:
+                return self.err(404, "this job has no such option")
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as z:
+                z.writestr("optimized_tflm.tflite", TFLITE)
+                z.writestr("c/model_data.cc", "const unsigned char g_model_data[] = {0x1c};\n")
+            base = J["model"].rsplit(".", 1)[0]
+            return Response(buf.getvalue(), media_type="application/zip",
+                            headers={"content-disposition": f'attachment; filename="{base}_sensorforge_option_{opt}.zip"'})
         if J["status"] != "done" or J["kind"] == "fit" or J["verdict"] != "PASS":
             return self.err(404, "this job produced no file to download")
         m = J["model"]
