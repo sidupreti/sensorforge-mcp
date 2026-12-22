@@ -33,6 +33,10 @@ TARGETS = [
     dict(name="ethos-u55-128", description="Arm Ethos-U55 NPU (128 MACs/cycle).", ram_kb=None, flash_kb=None, npu=True,
          runtime="tflite-micro", time_target=False, time_why="A time per inference target is taken on Cortex-M33 chips.", vela=True),
 ]
+TARGETS.append(dict(name="npu-accelerator", label="NPU accelerator (no memory limit)", path="npu", npu=True, vela=False, compute=True,
+                    description="An NPU or AI accelerator with its own DRAM (an M.2 or PCIe module). Memory is not the limit here, compute is.",
+                    compute_levels=[25, 50, 70], efforts=["thorough"], tasks=["classify", "detect"], outputs=["onnx"], time_target=False,
+                    ram_kb=None, flash_kb=None))
 PLANS = {"sfk_team": "team", "sfk_trial": "trial", "sfk_capped": "team", "sfk_pending": "pending"}
 
 
@@ -47,6 +51,11 @@ class Fake:
         self.slow_polls = 4
         self.flaky = 0                   # the next n run-status calls answer 503 (a deploy in progress)
         self.trial_runs_left = 7
+        self.npu_part_size = 1000            # small parts, so a test file has several
+        self.npu_parts = {}                  # upload_id -> {n: (bytes, headers)}
+        self.npu_started = []                # each POST /api/npu/jobs form
+        self.npu_finished = []               # each /uploaded body
+        self.break_part = None               # (upload role, part n): that PUT answers 500
         self.app = Starlette(routes=[Mount("/optimize", routes=[
             Route("/api/targets", self.targets),
             Route("/api/me", self.me),
@@ -55,7 +64,9 @@ class Fake:
             Route("/api/jobs/{jid}/stop", self.stop, methods=["POST"]),
             Route("/api/jobs/{jid}/report", self.report),
             Route("/api/jobs/{jid}/download", self.download),
-        ])])
+            Route("/api/npu/jobs", self.npu_start, methods=["POST"]),
+            Route("/api/npu/jobs/{jid}/uploaded", self.npu_uploaded, methods=["POST"]),
+        ]), Route("/storage/{uid}/{n}", self.npu_put, methods=["PUT"])])
 
     # ------------------------------------------------------------ helpers
 
@@ -150,9 +161,79 @@ class Fake:
                               error=None, polls=0)
         return JSONResponse(dict(id=jid, status="queued", position=1))
 
+    # ------------------------------------------------------------ the NPU path (presigned part uploads)
+
+    async def npu_start(self, request):
+        self.record(request)
+        key = self.who(request)
+        if not key:
+            return self.err(401, "Please sign in.")
+        if PLANS[key] != "team":
+            return self.err(402, "The NPU accelerator targets are part of the paid plans. Write to us to try them.")
+        f = {k: v for k, v in (await request.form()).items() if isinstance(v, str)}
+        self.npu_started.append(dict(f, _ctype=request.headers.get("content-type", "")))
+        if f.get("macs_cut") not in ("25", "50", "70"):
+            return self.err(422, "Compute reduction: 25, 50, 70 (% fewer multiply-accumulates)")
+        if not f.get("model_name", "").lower().endswith((".onnx", ".tflite")):
+            return self.err(415, "The model: a float .onnx file (weights inside the file) or a .tflite file.")
+        jid = uuid.uuid4().hex[:16]
+        ups = {}
+        for role in ("model", "data", "test_data"):
+            if not f.get(f"{role}_name"):
+                continue
+            size, ps = int(f[f"{role}_bytes"]), self.npu_part_size
+            n = max(1, -(-size // ps)); uid = f"up-{role}-{jid}"
+            self.npu_parts[uid] = {}
+            base = f"{request.url.scheme}://{request.url.netloc}"
+            ups[role] = dict(key=f"in/{role}/{f[role + '_name']}", upload_id=uid, part_size=ps, parts=n, size=size,
+                             urls=[f"{base}/storage/{uid}/{k}" for k in range(1, n + 1)], expires=time.time() + 86400)
+        self.jobs[jid] = dict(id=jid, key=key, kind="npu", mode="thorough", status="uploading", model=f["model_name"], data=f.get("data_name"),
+                              params=dict(kind="npu", target=f.get("target"), macs_cut=float(f["macs_cut"]), task=f.get("task", "auto")),
+                              created=time.time(), started=None, finished=None, verdict=None, error=None, polls=0, uploads=ups)
+        return JSONResponse(dict(id=jid, uploads=ups))
+
+    async def npu_put(self, request):
+        uid, n = request.path_params["uid"], int(request.path_params["n"])
+        if uid not in self.npu_parts:
+            return Response(status_code=403)
+        if self.break_part and uid.startswith(f"up-{self.break_part[0]}-") and n == self.break_part[1]:
+            return Response("broken", status_code=500)
+        body = await request.body()
+        self.npu_parts[uid][n] = (body, dict(request.headers))
+        import hashlib
+        return Response(status_code=200, headers={"ETag": '"' + hashlib.md5(body).hexdigest() + '"'})
+
+    async def npu_uploaded(self, request):
+        self.record(request)
+        J, e = self.own(request)
+        if e:
+            return e
+        if J["status"] != "uploading":
+            return self.err(409, "this job is not waiting for its upload")
+        body = await request.json()
+        self.npu_finished.append(body)
+        import hashlib
+        for role, u in J["uploads"].items():
+            b = body.get(role) or {}
+            got = self.npu_parts.get(u["upload_id"], {})
+            if b.get("upload_id") != u["upload_id"] or len(got) != u["parts"]:
+                return self.err(422, f"{role}: the upload is not complete ({len(got)} of {u['parts']} parts arrived)")
+            for p in b.get("parts") or []:
+                if p.get("etag") and p["etag"].strip('"') != hashlib.md5(got[p["n"]][0]).hexdigest():
+                    return self.err(422, f"{role}: part {p['n']} arrived damaged; send the file again")
+            J.setdefault("bytes", {})[role] = sum(len(v[0]) for v in got.values())
+        J["status"] = "queued_remote"
+        return JSONResponse(dict(id=J["id"], status="queued_remote"))
+
     def advance(self, J):
         J["polls"] += 1
         m = J["model"]
+        if J["kind"] == "npu":
+            if J["status"] == "queued_remote":
+                J.update(status="remote", started=time.time())
+            elif J["status"] == "remote" and not m.startswith("slow"):
+                J.update(status="done", finished=time.time(), verdict="TARGET MISSED" if m.startswith("miss") else "PASS")
+            return
         if J["status"] in ("done", "failed", "stopped"):
             return
         if J["polls"] == 1:
@@ -175,6 +256,16 @@ class Fake:
     def summary(self, J):
         if J["status"] != "done":
             return {}
+        if J["kind"] == "npu":
+            miss = J["verdict"] == "TARGET MISSED"
+            return dict(verdict=J["verdict"], kind="npu", compute=True, task="detection", metric="AP@[.5:.95]",
+                        before=dict(accuracy=0.4033, macs=13_343_000_000, params=8_968_255, onnx_bytes=35_858_002, label="your file"),
+                        after=dict(accuracy=0.3851, macs=8_100_000_000 if miss else 6_600_000_000, params=4_400_000, onnx_bytes=17_700_000),
+                        accuracy_samples=2000, accuracy_runtime="onnxruntime 1.26.0", test_split="your test set",
+                        macs_cut_asked=J["params"]["macs_cut"], machine="c7i.4xlarge", ok=True, advice=[], warnings=[],
+                        headline=("TARGET MISSED: 39.3% less compute" if miss else "PASS: 50.5% less compute") +
+                        " (multiply-accumulates), -1.82 pts AP@[.5:.95].",
+                        download_notes=None, changes=["Color order: BGR.", "This run had a CPU machine (c7i.4xlarge, 16 vCPUs)."])
         if J["kind"] == "fit":
             return dict(verdict=J["verdict"], rows=[dict(target=J["params"]["target"], verdict="runs as is", arena_bytes=24640,
                                                          file_bytes=47616, lossless=20800, ram_build=None)],
@@ -212,10 +303,12 @@ class Fake:
         return JSONResponse(dict(
             id=J["id"], kind=J["kind"], mode=J["mode"], status=J["status"], position=1 if J["status"] == "queued" else None,
             model=J["model"], data=J["data"], created=J["created"], started=J["started"], finished=J["finished"],
-            verdict=J["verdict"], error=J["error"], log=["step one", "| a | table |", "search: step 3 of 10"],
+            verdict=J["verdict"], error=J["error"],
+            log=(["Optimizing (45%), on a CPU machine."] if J["status"] == "remote" else ["Waiting for a machine."] if J["status"] == "queued_remote"
+                 else []) if J["kind"] == "npu" else ["step one", "| a | table |", "search: step 3 of 10"],
             usage=dict(cpu_seconds=1.0, wall_seconds=1.5, peak_rss_mb=100.0), params=J["params"], summary=s,
             has_report=J["status"] == "done", has_pdf=False,
-            has_download=J["status"] == "done" and J["kind"] != "fit" and J["verdict"] == "PASS",
+            has_download=J["status"] == "done" and J["kind"] != "fit" and J["verdict"] in ("PASS", "TARGET MISSED"),
             may_download=plan == "team"))
 
     async def stop(self, request):
@@ -223,7 +316,7 @@ class Fake:
         J, e = self.own(request)
         if e:
             return e
-        if J["status"] in ("queued", "running"):
+        if J["status"] in ("queued", "running", "uploading", "queued_remote", "remote"):
             J["status"] = "stopped"
             return JSONResponse(dict(stopped=True))
         return JSONResponse(dict(stopped=False))
@@ -257,9 +350,18 @@ class Fake:
             base = J["model"].rsplit(".", 1)[0]
             return Response(buf.getvalue(), media_type="application/zip",
                             headers={"content-disposition": f'attachment; filename="{base}_sensorforge_option_{opt}.zip"'})
-        if J["status"] != "done" or J["kind"] == "fit" or J["verdict"] != "PASS":
+        if J["status"] != "done" or J["kind"] == "fit" or J["verdict"] not in ("PASS", "TARGET MISSED"):
             return self.err(404, "this job produced no file to download")
         m = J["model"]
+        if J["kind"] == "npu":
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as z:
+                z.writestr("optimized.onnx", b"\x08\x08onnx-stand-in")
+                z.writestr("report.md", "# NPU optimization: PASS\n")
+                z.writestr("README.txt", "Files in this download\n")
+            base = m.rsplit(".", 1)[0]
+            return Response(buf.getvalue(), media_type="application/zip",
+                            headers={"content-disposition": f'attachment; filename="{base}_sensorforge_npu.zip"'})
         if m.startswith("bare"):
             return Response(TFLITE, media_type="application/octet-stream",
                             headers={"content-disposition": 'attachment; filename="bare_model_lossless.tflite"'})

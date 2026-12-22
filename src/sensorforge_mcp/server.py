@@ -21,7 +21,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from . import __version__, datacheck, files, fmt
-from .api import MAX_DATA_BYTES, CountingFile, Service, ServiceError
+from .api import MAX_DATA_BYTES, NPU_MAX_BYTES, CountingFile, NpuUpload, Service, ServiceError
 
 INSTRUCTIONS = """SensorForge Optimizer: we shrink trained models to fit edge devices. Upload a .tflite or .onnx model; get back
 a TensorFlow Lite Micro model (and its C sources) that needs less SRAM and flash, within the accuracy limit you set.
@@ -31,6 +31,9 @@ Typical flow: list_chips -> check_fit (seconds) -> lossless (under a minute, no 
 (local) -> optimize (needs data; quick about 15 minutes for small models, up to about 30; thorough several hours on many
 models, up to about 3 hours 45 minutes; plus any time waiting in line) -> wait_for_run (call again while it says still
 running) -> download. For the best result use effort='thorough' with a good amount of labelled data.
+NPU accelerators (an M.2 / PCIe module whose compiler takes a float ONNX model): optimize_for_npu(model, data, compute_cut=25|50|70)
+uploads the files (up to 20 GB) and returns a run id; the run takes up to about 8 hours on a machine of its own; wait_for_run /
+run_status, then download unpacks optimized.onnx (same inputs and outputs as yours) and the report.
 Paths may be relative to the working directory or start with ~. Needs SENSORFORGE_API_KEY."""
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True)
@@ -46,6 +49,8 @@ DEFAULT_CHIP = "cortex-m-cmsis"     # check_fit without chips: a generic Arm Cor
 REPORT_MAX_CHARS = 40_000
 # the service's Images setting (its form field norm): how a float model's input pixels were scaled in training
 NORM = {"auto": None, "0..1": "zero_one", "-1..1": "minus_one_one", "0..255": "zero_255", "imagenet": "imagenet"}
+NPU_TASK = {"auto": "auto", "classifier": "classify", "detector": "detect"}
+NPU_CHIP = "npu-accelerator"
 
 
 class RunBook:
@@ -138,6 +143,15 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         near = difflib.get_close_matches(chip.lower(), list(low), n=3, cutoff=0.5)
         hint = f" Did you mean {', '.join(low[n] for n in near)}?" if near else ""
         raise ServiceError(f"Unknown chip {chip!r}.{hint} list_chips shows the chips: " + ", ".join(names) + ".")
+
+    async def npu_path(chip):
+        """The chip's target when it is an NPU accelerator (path "npu"), else None."""
+        return next((t for t in await targets() if t.get("name") == chip and t.get("path") == "npu"), None)
+
+    async def not_npu(chip, tool):
+        if await npu_path(chip):
+            raise ServiceError(f"{chip} is an NPU accelerator: {tool} is for microcontroller chips. Use optimize_for_npu(model_path, "
+                               f"data_path, compute_cut=25|50|70, chip=\"{chip}\") instead.")
 
     async def model_limit(ask=True):
         """The service's model size limit in bytes, from /api/me's limits (cached for the session), or None when the service does not say
@@ -351,6 +365,12 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         ts = await targets(fresh=True)
         lines = [f"{len(ts)} chips (the model's SRAM / flash budget on each):"]
         for t in ts:
+            if t.get("path") == "npu":
+                levels = ", ".join(f"{v:g}" for v in t.get("compute_levels") or []) or "25, 50, 70"
+                lines.append(f"- {t['name']} ({t.get('label') or 'NPU accelerator'}): no memory budget; less compute, a float ONNX file "
+                             f"back. Use optimize_for_npu (compute_cut {levels}% fewer multiply-accumulates), not check_fit, lossless "
+                             "or optimize.")
+                continue
             budget = (f"{t['ram_kb']:g} KB SRAM, {t['flash_kb']:g} KB flash" if t.get("ram_kb") and t.get("flash_kb")
                       else "set your own budget")
             desc = _first_sentence(t.get("description") or "")
@@ -381,6 +401,8 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         if len(names) > MAX_CHIPS:
             raise ServiceError(f"At most {MAX_CHIPS} chips per call (each is one run); pick the ones you are considering.")
         names = list(dict.fromkeys([await check_chip(c) for c in names]))
+        for c in names:
+            await not_npu(c, "check_fit")
         await preflight("fit", runs=len(names), model=model)
         ids = []
         for c in names:
@@ -450,6 +472,7 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         about four minutes it returns the run id: then call wait_for_run and download."""
         model = await model_file(model_path)
         chip = await check_chip(chip)
+        await not_npu(chip, "lossless")
         await preflight("lossless", model=model)
         r = await upload("lossless", chip, model, ctx=ctx)
         jobs, finished = await wait([r["id"]], FIT_WAIT_S, ctx, "lossless")
@@ -514,6 +537,7 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         model = await model_file(model_path)
         data = files.check_data_file(data_path)
         chip = await check_chip(chip)
+        await not_npu(chip, "optimize")
         if clock_mhz is not None and time_ms is None:
             raise ToolError("Not submitted: clock_mhz goes with a time_ms target.")
         if time_ms is not None:
@@ -549,6 +573,108 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
             + ("; a first result (the quick search it does first) shows while it goes on" if effort == "thorough" else "")
             + (", once the runs ahead of it are done." if pos else "."),
             f"Next: wait_for_run(\"{r['id']}\"); call it again while it says still running. Then download(\"{r['id']}\")."])
+
+    @mcp.tool(title="Optimize for an NPU accelerator", annotations=SUBMITS, structured_output=False)
+    @_tool_errors
+    async def optimize_for_npu(
+        model_path: Annotated[str, Field(description="The trained model: a float .onnx file with its weights inside the file, or a "
+                                                     ".tflite file. Object detectors: YOLOX-style or YOLOv5-style, one output.")],
+        data_path: Annotated[str, Field(description="Labelled data, up to 20 GB with the model: a .zip of class folders (train/ and "
+                                                    "test/ folders fix the test set); for a detector, a .zip of photos with COCO-style "
+                                                    "json annotations (train/ and val/ folders, each with its json and its photos); or "
+                                                    "an .npz (X, y) of a classifier's inputs.")],
+        compute_cut: Annotated[Literal[25, 50, 70], Field(description="At least this % fewer multiply-accumulates. The result is the "
+                                                                      "most accurate network the service can make with that cut; the "
+                                                                      "accuracy change is reported, whatever it is (no accuracy limit). "
+                                                                      "Unsure: 25 first.")] = 50,
+        model_type: Annotated[Literal["auto", "classifier", "detector"], Field(description="What the model is. 'auto' decides from "
+                                                                                          "the data: a zip with a COCO json is a "
+                                                                                          "detector.")] = "auto",
+        image_scaling: Annotated[Literal["auto", "0..1", "-1..1", "0..255", "imagenet"], Field(
+            description="How the model's input pixels were scaled in training: YOLOX (original export) '0..255'; YOLOv5 '0..1'; "
+                        "torchvision / timm ImageNet classifiers 'imagenet'; inputs in [-1, 1] '-1..1'. Needed for every .onnx model "
+                        "with image data; 'auto' only for an int8 .tflite or an .npz.")] = "auto",
+        color_order: Annotated[Literal["auto", "rgb", "bgr"], Field(description="Detectors: the channel order the model takes photos "
+                                                                               "in. YOLOX (original export) 'bgr', YOLOv5 'rgb'; 'auto' = "
+                                                                               "as the model's family expects. Classifiers take RGB.")] = "auto",
+        test_data_path: Annotated[str | None, Field(description="Optional: a separate test set in the same format as the data "
+                                                              "(instead of test/ or val/ folders inside it).")] = None,
+        chip: Annotated[str, Field(description="The NPU accelerator target from list_chips.")] = NPU_CHIP,
+        ctx: Context = None,
+    ) -> str:
+        """Make a model need less compute on an NPU accelerator (an M.2 or PCIe module whose compiler takes a float ONNX model):
+        pick a compute cut of 25, 50 or 70% fewer multiply-accumulates; get back the most accurate network the
+        service can make at that size, as a float ONNX file with the same inputs and outputs as yours, with its accuracy measured
+        before and after on your test data. Thorough only; for the best result, plenty of labelled data (1,000+ images per class for
+        a classifier, thousands of labelled photos for a detector). Uploads the files straight to the service's storage (this call
+        lasts as long as the upload), then returns the run id: the run takes up to about 8 hours on a machine of its own, plus any
+        wait for a machine. Then call wait_for_run(run_id) (again while it says still running, or come back later with
+        run_status) and download(run_id). Compute is counted, not timed: measure the speed on your accelerator."""
+        model = files.check_npu_model(model_path)
+        data = files.check_npu_data(data_path)
+        test = files.check_npu_data(test_data_path, "test data") if test_data_path else None
+        total = sum(os.path.getsize(p) for p in (model, data, test) if p)
+        if total > NPU_MAX_BYTES:
+            raise ServiceError(f"The model and the data together are {total / 1024 ** 3:.1f} GB; one NPU run takes up to 20 GB.")
+        chip = await check_chip(chip)
+        t = await npu_path(chip)
+        if t is None:
+            npus = [x["name"] for x in await targets() if x.get("path") == "npu"]
+            raise ServiceError(f"{chip} is not an NPU accelerator target"
+                               + (f"; use {', '.join(npus)}." if npus else "; this service offers none right now (list_chips)."))
+        levels = [float(v) for v in t.get("compute_levels") or []]
+        if levels and float(compute_cut) not in levels:
+            raise ServiceError(f"compute_cut: {', '.join(f'{v:g}' for v in levels)} on {chip}.")
+        task = NPU_TASK[model_type]
+        if color_order != "auto" and task != "detect":
+            raise ToolError("Not submitted: color_order goes with model_type='detector' (classifiers take RGB photos).")
+        if task != "auto" and task not in (t.get("tasks") or [task]):
+            raise ServiceError(f"{chip} does not take a {model_type} yet.")
+        images = data.lower().endswith(".zip")
+        if image_scaling == "auto" and model.lower().endswith(".onnx") and images:
+            raise ToolError("Not submitted (no run was used): an ONNX file does not say how its input pixels were scaled. Pass "
+                            "image_scaling: '0..255' (YOLOX, original export), '0..1' (YOLOv5, or pixels / 255), 'imagenet' "
+                            "(torchvision / timm ImageNet classifiers) or '-1..1'.")
+        hint = await anyio.to_thread.run_sync(_npu_zip_problem, data, task)
+        if hint:
+            raise ToolError("Not submitted (no run was used): " + hint)
+        fields = dict(target=chip, effort="thorough", macs_cut=str(int(compute_cut)), task=task, norm=NORM.get(image_scaling),
+                      channel_order=color_order if task == "detect" and color_order != "auto" else None)
+        roles = {"model": model, "data": data}
+        if test:
+            roles["test_data"] = test
+        up = NpuUpload(svc)
+        job = await up.start(fields, roles)
+        rid = job["id"]
+        book.add(rid, model, "npu")
+        t0, sent_before = time.monotonic(), 0
+        try:
+            done = {}
+            for role, u in (job.get("uploads") or {}).items():
+                path = roles[role]
+
+                async def progress(sent, role=role, base=sent_before):
+                    await _progress(ctx, base + sent, total, f"uploading {role}: {(base + sent) / 2**20:,.0f} of {total / 2**20:,.0f} MB sent")
+                done[role] = {"upload_id": u["upload_id"], "parts": await up.put_parts(path, u, progress)}
+                sent_before += os.path.getsize(path)
+            r = await up.finish(rid, done)
+        except BaseException as e:
+            try:                         # (an unfinished upload would count as one of the team's two NPU runs for 24 hours)
+                await svc.stop(rid)
+            except Exception:
+                pass
+            if isinstance(e, ServiceError):
+                raise ServiceError(f"{e} The run {rid} was stopped; nothing ran on a machine.", e.status) from e
+            raise
+        secs = time.monotonic() - t0
+        return "\n".join([
+            f"Submitted NPU run {rid}: {os.path.basename(model)} on {chip}, at least {int(compute_cut)}% fewer multiply-accumulates"
+            f"{', ' + model_type if model_type != 'auto' else ''}{', images ' + image_scaling if image_scaling != 'auto' else ''}"
+            f"{', color order ' + color_order.upper() if fields['channel_order'] else ''}; {total / 2**20:,.1f} MB uploaded in "
+            f"{fmt.duration(secs)}.",
+            f"Status: {fmt.NPU_STATES.get(r.get('status'), r.get('status'))}. It takes {fmt.npu_length()}, plus any wait for a machine.",
+            f"Next: wait_for_run(\"{rid}\") (each call waits up to 10 minutes; call it again while it says still running, or come back "
+            f"later with run_status(\"{rid}\")). Then download(\"{rid}\")."])
 
     @mcp.tool(title="Run status", annotations=READ_ONLY, structured_output=False)
     @_tool_errors
@@ -657,6 +783,27 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         return _prompt_text(model_path, chip, data_path)
 
     return mcp
+
+
+def _npu_zip_problem(data, task):
+    """A quick look inside a data zip for the NPU path (names only, nothing unpacked): a detector needs COCO-style json annotations with
+    its photos; a classifier, class folders. A sentence when the zip cannot be what the run needs, else None."""
+    import zipfile
+    if not data.lower().endswith(".zip"):
+        return None
+    try:
+        with zipfile.ZipFile(data) as z:
+            names = [n for n in z.namelist() if not n.startswith("__MACOSX") and not os.path.basename(n).startswith(".")]
+    except (zipfile.BadZipFile, OSError) as e:
+        return f"{os.path.basename(data)} is not a readable zip ({type(e).__name__})."
+    jsons = [n for n in names if n.lower().endswith(".json")]
+    photos = [n for n in names if n.lower().endswith((".jpg", ".jpeg", ".png", ".bmp", ".webp"))]
+    if not photos and not any(n.lower().endswith(".npz") for n in names):
+        return f"{os.path.basename(data)} holds no JPEG or PNG photos."
+    if task == "detect" and not jsons:
+        return (f"{os.path.basename(data)} has no json: a detector's data is photos with COCO-style json annotations (images, "
+                "annotations, categories), best as train/ and val/ folders, each with its json and its photos.")
+    return None
 
 
 _ABBREV = ("e.g", "i.e", "ext", "approx", "vs", "etc")

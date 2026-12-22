@@ -3,6 +3,31 @@
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project uses [semantic versioning](https://semver.org/).
 
+## [0.3.0] - not released
+
+Not released yet: goes out with the service release that adds the NPU accelerator target, after approval. Takes in
+0.2.0 (below), which was never released.
+
+### Added
+
+- `optimize_for_npu`: an NPU accelerator (an M.2 or PCIe module whose compiler takes a float ONNX model) needs less
+  compute: `compute_cut` 25, 50 or 70% fewer multiply-accumulates, `model_type` (classifier or detector),
+  `image_scaling`, `color_order` for detectors, an optional `test_data_path`. The model (a float `.onnx` or a
+  `.tflite`) and the data (up to 20 GB together) go straight to the service's storage in parts, with progress; the API
+  key is never sent to the storage links. An upload that cannot finish stops its run, so it does not hold one of the
+  team's two NPU runs. Returns the run id: the run takes up to about 8 hours 10 minutes on a machine of its own.
+- `run_status` and `wait_for_run` show an NPU run's state (waiting for a machine, starting, running with its stage,
+  finishing) and its result: compute (multiply-accumulates), parameters and the model's measure (top-1 accuracy or
+  AP@[.5:.95]) before and after, on how many test samples, and the run's notes. `download` unpacks `optimized.onnx`,
+  `report.md` and `README.txt`.
+- `list_chips` lists the NPU accelerator target with its compute cuts.
+
+### Changed
+
+- `check_fit`, `lossless` and `optimize` send an NPU accelerator target to `optimize_for_npu` instead of submitting.
+- Before anything is uploaded, `optimize_for_npu` asks for `image_scaling` for an ONNX model with image data, and for
+  COCO-style json annotations in a detector's zip.
+
 ## [0.2.0] - not released
 
 Not released yet: the PyPI and MCP Registry release waits for approval. Takes in the fixes once planned as 0.1.1.

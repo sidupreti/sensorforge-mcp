@@ -21,6 +21,9 @@ PLANS_HELP = f"See the plans on {KEYS_PAGE}."
 MAX_MODEL_BYTES = 100 * 1024 * 1024      # the service's default since 2026-12-02; /api/me's limits, when it sends them, win
 MAX_DATA_BYTES = 500 * 1024 * 1024
 MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024
+# the NPU accelerator path (service 2026-12-23): files go straight to the service's storage in parts, up to 20 GB together
+NPU_MAX_BYTES = 20 * 1024 ** 3
+PART_TRIES = 3
 CLIENT = f"sensorforge-mcp/{__version__}"
 
 
@@ -93,9 +96,11 @@ class CountingFile(io.FileIO):
 class Service:
     """One call per method; each opens its own connection (calls are minutes apart)."""
 
-    def __init__(self, config: Config | None = None, transport: httpx.AsyncBaseTransport | None = None):
+    def __init__(self, config: Config | None = None, transport: httpx.AsyncBaseTransport | None = None,
+                 storage_transport: httpx.AsyncBaseTransport | None = None):
         self.config = config or Config.from_env()
         self._transport = transport
+        self._storage_transport = storage_transport      # (tests: where the part uploads go)
 
     # ------------------------------------------------------------ plumbing
 
@@ -256,6 +261,67 @@ class Service:
                                 content_type=r.headers.get("content-type", ""), bytes=n)
         except httpx.HTTPError as e:
             raise self._unreachable(e)
+
+
+class NpuUpload:
+    """The NPU path's three steps (the page's own calls): start the run with the files' names and sizes (POST /api/npu/jobs), PUT each part
+    of each file to the storage link the service gave for it, then say the upload is done (POST /api/npu/jobs/<id>/uploaded). The storage
+    links are presigned: they get the file bytes and nothing else (never the API key)."""
+
+    def __init__(self, service: "Service"):
+        self.svc = service
+
+    async def start(self, fields: dict, files: dict) -> dict:
+        form = {k: str(v) for k, v in fields.items() if v is not None and v != ""}
+        for role, path in files.items():
+            form[f"{role}_name"] = os.path.basename(path)
+            form[f"{role}_bytes"] = str(os.path.getsize(path))
+        return await self.svc.json("POST", "api/npu/jobs", data=form, what="submit")
+
+    @staticmethod
+    def check_link(url: str, service_url: str):
+        u = urlparse(url or "")
+        if u.scheme == "https" or (u.scheme == "http" and _local(u.hostname or "") and _local(urlparse(service_url).hostname or "")):
+            return
+        raise ServiceError("The service gave an upload link this client will not use (not https); nothing was sent. Try again later.")
+
+    async def put_parts(self, path: str, up: dict, progress=None) -> list:
+        """Every part of one file, in order, each exactly part_size bytes (the last: the rest), as the link was signed for that length.
+        Returns [{"n", "etag"}]. progress(sent_bytes) after each part."""
+        urls, ps, size = up.get("urls") or [], int(up["part_size"]), os.path.getsize(path)
+        if size != int(up.get("size", size)):
+            raise ServiceError(f"{os.path.basename(path)} changed size since the run was started; start it again.")
+        for url in urls:
+            self.check_link(url, self.svc.config.url)
+        parts, sent = [], 0
+        timeout = httpx.Timeout(connect=30.0, read=300.0, write=600.0, pool=30.0)
+        # (no base URL, no Authorization: the storage link is all a part needs)
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, transport=self.svc._storage_transport) as c:
+            with open(path, "rb") as f:
+                for k, url in enumerate(urls, 1):
+                    f.seek((k - 1) * ps)
+                    chunk = f.read(ps)
+                    last = None
+                    for attempt in range(PART_TRIES):
+                        try:
+                            r = await c.put(url, content=chunk, headers={"Content-Type": "application/octet-stream",
+                                                                         "User-Agent": CLIENT})
+                            if r.status_code < 300:
+                                parts.append({"n": k, "etag": r.headers.get("etag", "")})
+                                break
+                            last = f"HTTP {r.status_code}"
+                        except httpx.HTTPError as e:
+                            last = type(e).__name__
+                    else:
+                        raise ServiceError(f"The upload of {os.path.basename(path)} stopped at part {k} of {len(urls)} ({last}). "
+                                           "Nothing was started on a machine; stop_run the run and start it again.")
+                    sent += len(chunk)
+                    if progress:
+                        await progress(sent)
+        return parts
+
+    async def finish(self, run_id: str, done: dict) -> dict:
+        return await self.svc.json("POST", f"api/npu/jobs/{_id(run_id)}/uploaded", json=done, what="run")
 
 
 def _id(run_id) -> str:

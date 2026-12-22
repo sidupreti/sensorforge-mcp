@@ -3,7 +3,7 @@
   "name": "io.github.sidupreti/sensorforge-mcp",
   "title": "SensorForge Optimizer",
   "description": "Shrink trained models to fit edge devices with the hosted SensorForge Optimizer.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "websiteUrl": "https://sensorforge.dev/optimize",
   "repository": {
     "url": "https://github.com/sidupreti/sensorforge-mcp",
@@ -14,7 +14,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "sensorforge-mcp",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

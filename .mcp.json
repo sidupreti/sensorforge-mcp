@@ -2,7 +2,7 @@
   "mcpServers": {
     "sensorforge": {
       "command": "uvx",
-      "args": ["sensorforge-mcp==0.2.0"],
+      "args": ["sensorforge-mcp==0.3.0"],
       "env": { "SENSORFORGE_API_KEY": "${user_config.api_key}" }
     }
   }

@@ -90,6 +90,7 @@ project so any agent knows the flow.
 | `check_fit` | Does the model run on a chip, and in how much SRAM and flash? Seconds; no data. |
 | `lossless` | Less SRAM and flash, outputs bit-identical to yours; no data. Waits, downloads and unpacks. |
 | `check_data` | Checks your data file against the model, locally. Nothing is uploaded. |
+| `optimize_for_npu` | For an NPU accelerator (an M.2 or PCIe module whose compiler takes a float ONNX model): the most accurate network with at least 25, 50 or 70% fewer multiply-accumulates (`compute_cut`), as a float ONNX file with the same inputs and outputs as yours. Uploads the model and data (up to 20 GB together) and returns a run id; the run takes up to about 8 hours 10 minutes. `model_type`, `image_scaling`, `color_order` (detectors), `test_data_path`. |
 | `optimize` | The smallest model within your accuracy limit, retrained on your data. Returns a run id at once. `effort`: `thorough` for the best result (several hours on many models, up to about 3 hours 45 minutes) or `quick` (about 15 minutes for small models, up to about 30). Optional goals: `ram_kb`, `flash_kb`, and `time_ms` (with `clock_mhz`) on the chips `list_chips` marks. |
 | `wait_for_run` | Waits for a run (up to 10 minutes per call) and returns the result; call again while it says still running. |
 | `run_status` | A run's state now: place in the queue, running, or the verdict with before → after figures and any other options the run measured. |
@@ -118,6 +119,24 @@ What a download holds (the report's "Which file to use" line names the files in 
 - the report (`report.md` or `lossless.md`).
 
 On the trial plan the results and the report are shown, and downloads come with the paid plans.
+
+## NPU accelerators: optimize_for_npu
+
+For an NPU or AI accelerator with its own memory, whose compiler takes a float ONNX model, memory is not the limit:
+compute is. `optimize_for_npu(model_path, data_path, compute_cut=50, ...)` gives back the most accurate network the
+service can make with at least that many fewer multiply-accumulates, as `optimized.onnx` (same input and output names
+and shapes as yours), with the model's measure before and after on your test data. Thorough only; part of the Team and
+Vendor plans; two NPU runs per team at a time.
+
+- **Model**: a float `.onnx` with its weights inside the file, or a `.tflite`. Detectors: YOLOX-style or YOLOv5-style,
+  one output.
+- **Classifier data**: a `.zip` of class folders (`train/` and `test/` folders fix the test set), or an `.npz` (X, y).
+- **Detector data**: a `.zip` of photos with COCO-style json annotations, best as `train/` and `val/` folders, each
+  with its json and photos; the json's categories in ascending id order are the model's classes.
+- **image_scaling**: YOLOX (original export) `0..255`; YOLOv5 `0..1`; torchvision / timm ImageNet classifiers
+  `imagenet`. **color_order** (detectors): YOLOX `bgr`, YOLOv5 `rgb`.
+- **For the best result**, plenty of labelled data: 1,000 or more images per class for a classifier; thousands of
+  labelled photos for a detector (tens of thousands is better).
 
 ## Data for optimize
 

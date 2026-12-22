@@ -16,7 +16,7 @@ pytestmark = pytest.mark.anyio
 HERE = os.path.dirname(__file__)
 TINY = os.path.join(HERE, "data", "tiny_int8.tflite")
 TOOLS = {"list_chips", "check_fit", "check_data", "lossless", "optimize", "run_status", "wait_for_run", "get_report",
-         "download", "list_runs", "stop_run", "account"}
+         "download", "list_runs", "stop_run", "account", "optimize_for_npu"}
 # terms that must never reach an agent: a local, git-ignored list (tests/.private_terms.txt), one regex per line
 _TERMS = os.path.join(HERE, ".private_terms.txt")
 _LINES = [l.strip() for l in open(_TERMS)] if os.path.exists(_TERMS) else []

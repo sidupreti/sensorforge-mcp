@@ -153,6 +153,46 @@ def _safe_member(name: str):
     return parts
 
 
+NPU_MODEL_EXT = (".onnx", ".tflite")
+
+
+def check_npu_model(path: str) -> str:
+    """A model for the NPU accelerator path: a float .onnx with its weights inside the file, or a .tflite. Its absolute path, or a
+    ServiceError saying what to do."""
+    p = resolve(path)
+    if not os.path.isfile(p):
+        raise ServiceError(f"No model file at {p}.")
+    low = p.lower()
+    if low.endswith(".zip"):
+        raise ServiceError(f"{os.path.basename(p)}: the NPU accelerator takes the model itself, a float .onnx file (weights inside "
+                           "the file) or a .tflite file, not a .zip.")
+    if not low.endswith(NPU_MODEL_EXT):
+        raise ServiceError(f"{os.path.basename(p)} is not a model the NPU accelerator takes: a float .onnx file (weights inside the "
+                           "file) or a .tflite file." + (" " + EXPORT_FIRST if low.endswith(EXPORT_EXT) else ""))
+    if low.endswith(".onnx") and os.path.exists(p + ".data"):
+        raise ServiceError(f"{os.path.basename(p)} keeps its weights in {os.path.basename(p)}.data: save it with the weights inside "
+                           "the file (onnx.save(model, path, save_as_external_data=False)) for the NPU accelerator.")
+    if os.path.getsize(p) == 0:
+        raise ServiceError(f"{p} is empty.")
+    return p
+
+
+def check_npu_data(path: str, what: str = "data") -> str:
+    """Data for the NPU accelerator path: a .zip (class folders, or COCO json + photos for a detector) or an .npz, of any size up to
+    the service's 20 GB for the run's files together (checked by the caller)."""
+    p = resolve(path)
+    if os.path.isdir(p):
+        raise ServiceError(f"{path} is a folder. Zip it first (zip -r {os.path.basename(p)}.zip {os.path.basename(p)}).")
+    if not os.path.isfile(p):
+        raise ServiceError(f"No {what} file at {p}.")
+    if not p.lower().endswith(DATA_EXT):
+        raise ServiceError(f"{os.path.basename(p)}: the NPU accelerator takes {what} as a .zip (class folders; for a detector, COCO json "
+                           "annotations with their photos) or an .npz (X, y).")
+    if os.path.getsize(p) == 0:
+        raise ServiceError(f"{p} is empty.")
+    return p
+
+
 def unpack(zip_path: str, dest: str, overwrite: bool = False) -> list:
     """Unpacks a download into dest. Every entry is checked first: a path outside dest, a link or a device file stops the
     whole unpack before anything is written. Files are written plain (never executable); returns their relative paths."""
@@ -226,6 +266,10 @@ def describe(rel: str) -> str:
         return "how to build these into the firmware"
     if b.startswith("sf_") and b.endswith((".cc", ".h")):
         return "operators the model needs beside TensorFlow Lite Micro's own: compile into the firmware"
+    if b == "optimized.onnx":
+        return "the optimized network in float ONNX, same inputs and outputs as yours: for your NPU's compiler"
+    if b == "readme.txt":
+        return "one line per file; the ONNX line gives its accuracy, measured with onnxruntime"
     if b in ("report.md", "lossless.md", "fit.md"):
         return "the run's report: what changed and the measured figures"
     if b.endswith(".pdf"):

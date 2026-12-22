@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import time
 
-KIND = {"fit": "Check fit", "lossless": "Lossless", "optimize": "Optimize"}
+KIND = {"fit": "Check fit", "lossless": "Lossless", "optimize": "Optimize", "npu": "Optimize for NPU"}
 FINAL = ("done", "failed", "stopped", "unsupported", "refused")
 MAX_LINE = 400
 # the longest an Optimize run may take once it starts, in minutes: the service's own limits (its /api/me "limits.minutes"; quick 30 and
@@ -35,6 +35,18 @@ def limits_minutes(me):
 
 # how long a run usually takes once it starts
 USUAL = {"fit": "seconds", "lossless": "under a minute", "quick": run_length("quick"), "thorough": run_length("thorough")}
+# an NPU accelerator run (the service's npu_hours: 8 h for Thorough, plus the machine's start): what the page says
+NPU_HOURS = 8.0
+
+
+def npu_length(hours=None):
+    """How long an NPU accelerator run takes once its machine is free: its time budget plus the machine's start, as the page says it."""
+    return f"up to about {span(round((hours or NPU_HOURS) * 60) + 10)}, on a machine of its own"
+
+
+# the service's words for an NPU run's states (service/npujobs.py), as the page shows them
+NPU_STATES = {"uploading": "uploading", "queued_remote": "waiting for a machine", "launching": "starting a machine",
+              "remote": "running", "collecting": "finishing"}
 
 
 def is_final(j):
@@ -110,6 +122,8 @@ def outcome(j):
     v = str((j.get("summary") or {}).get("verdict") or j.get("verdict") or "")
     if j.get("status") != "done":
         return "other"
+    if j.get("kind") == "npu" and v.startswith("TARGET MISSED"):      # (an NPU run's file with less compute than asked: it ships)
+        return "pass"
     if v.startswith("PASS") or v == "runs as is" or (j.get("kind") == "fit" and not v.startswith("FAILED")):
         return "pass"
     if v.startswith(("REFUSED", "REJECTED")):
@@ -130,6 +144,11 @@ def headline(j):
 
 def status_line(j):
     st = j.get("status")
+    if j.get("kind") == "npu" and st in NPU_STATES:
+        now = next((clip(l, 200) for l in reversed(j.get("log") or []) if l), "").rstrip(".")
+        if now.lower() == NPU_STATES[st]:
+            now = ""
+        return f"Status: {NPU_STATES[st]}{' (' + now + ')' if now else ''}. NPU runs take {npu_length()}."
     if st == "queued":
         pos = j.get("position")
         return f"Status: queued{', ' + ordinal(pos) + ' in line' if pos else ''} (submitted {duration(time.time() - (j.get('created') or time.time()))} ago)."
@@ -243,8 +262,41 @@ def fit_notes(rows):
     return [f"{', '.join(t for t in ts if t)}: {n}" for n, ts in by.items()]
 
 
+def macs(x):
+    return "–" if x is None else f"{x / 1e9:.2f} G" if x >= 1e9 else f"{x / 1e6:.1f} M"
+
+
+def npu_result(j, max_notes=4):
+    """An NPU accelerator run's figures: compute and the model's measure, before and after (the page's table)."""
+    s = j.get("summary") or {}
+    v = str(s.get("verdict") or j.get("verdict") or "")
+    out = [f"Verdict: {v or 'no result'}"]
+    if s.get("headline"):
+        out.append(clip(s["headline"], 300))
+    b, a = s.get("before") or {}, s.get("after") or {}
+    if any(x is not None for x in (b.get("macs"), a.get("macs"), b.get("accuracy"), a.get("accuracy"))):
+        metric = str(s.get("metric") or "accuracy")
+        where = ", ".join(x for x in ["float ONNX", s.get("accuracy_runtime"),
+                                       f"{int(s['accuracy_samples']):,} test samples" if s.get("accuracy_samples") else "",
+                                       s.get("test_split")] if x)
+        d = f"{(a['accuracy'] - b['accuracy']) * 100:+.2f} pts" if b.get("accuracy") is not None and a.get("accuracy") is not None else ""
+        rows = [["Compute (multiply-accumulates per inference)", macs(b.get("macs")), macs(a.get("macs")), change(b.get("macs"), a.get("macs"))],
+                ["Weights (parameters)", f"{b['params']:,}" if b.get("params") is not None else "–",
+                 f"{a['params']:,}" if a.get("params") is not None else "–", change(b.get("params"), a.get("params"))],
+                [f"{metric[:1].upper() + metric[1:]} ({where})", pct(b.get("accuracy")), pct(a.get("accuracy")), d]]
+        out.append(table(["", "Your model", "After", "Change"], rows))
+        out.append("Compute is counted from the model's operators, not timed: measure the speed on your accelerator with its own tools.")
+    # (the service sends the run's notes in "changes": what the download holds, the color order used, the machine; then any warnings)
+    notes = [clip(x, 300) for x in (s.get("changes") or []) + (s.get("download_notes") or []) + (s.get("warnings") or [])]
+    if notes:
+        out.append("Notes:\n" + "\n".join(f"- {x}" for x in notes[:max_notes]))
+    return "\n".join(out)
+
+
 def result(j, targets=None, max_notes=3):
     """The figures of a finished run."""
+    if j.get("kind") == "npu":
+        return npu_result(j)
     s = j.get("summary") or {}
     out = []
     v = str(s.get("verdict") or j.get("verdict") or "")
@@ -333,6 +385,14 @@ def next_step(j, downloaded=False):
     if k == "fit":
         return ("Next: lossless(model, chip) gives less SRAM/flash with outputs identical to yours (no data); "
                 "optimize(model, data, chip) goes further within an accuracy limit.")
+    if k == "npu":
+        if o == "pass" and downloaded:
+            return "Next: compile optimized.onnx with your NPU's own compiler and measure its speed and accuracy there."
+        if o == "pass" and j.get("has_download") and j.get("may_download") is not False:
+            return f"Next: download(\"{rid}\") unpacks optimized.onnx, report.md and README.txt next to your model."
+        if o == "pass" and j.get("has_download"):
+            return f"Next: downloading the model is part of the paid plans; the full report is free: get_report(\"{rid}\")."
+        return f"Next: get_report(\"{rid}\") says why; fix the input and call optimize_for_npu again."
     if o == "no_model":
         # (never the setting the run already used: a thorough run is not told to try effort='thorough', 12-06 second review)
         thorough = j.get("mode") == "thorough" or (j.get("params") or {}).get("effort") == "thorough"
