@@ -156,3 +156,18 @@ async def test_a_storage_link_that_is_not_https_is_not_used(tmp_path):
     with pytest.raises(ServiceError):
         up.check_link("http://evil.example/part/1", up.svc.config.url)
     up.check_link("https://bucket.s3.amazonaws.com/k?X-Amz-Signature=1", up.svc.config.url)
+
+
+
+def test_the_service_verdict_words_and_the_accuracy_warning():
+    from sensorforge_mcp import fmt
+    j = dict(kind="npu", status="done", verdict="cut_reached", summary=dict(
+        verdict="cut_reached", verdict_text="Cut reached (51.9% fewer MACs)", accuracy_warning=True,
+        headline="Cut reached (51.9% fewer MACs) · AP@[.5:.95] 51.74% → 5.53% (-46.21 pts).",
+        accuracy_hint="Accuracy dropped 46.21 points. A longer run or more training data usually recovers most of it.",
+        before=dict(macs=24.44e9, accuracy=0.5174), after=dict(macs=11.76e9, accuracy=0.0553), metric="AP@[.5:.95]"))
+    t = fmt.npu_result(j)
+    assert t.startswith("Verdict: Cut reached (51.9% fewer MACs)\nCut reached (51.9% fewer MACs) · AP@[.5:.95] 51.74% → 5.53%")
+    assert "Warning: Accuracy dropped 46.21 points." in t
+    j["summary"].update(accuracy_warning=False, accuracy_hint=None)
+    assert "Warning:" not in fmt.npu_result(j)

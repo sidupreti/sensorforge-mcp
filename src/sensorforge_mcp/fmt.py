@@ -269,10 +269,14 @@ def macs(x):
 def npu_result(j, max_notes=4):
     """An NPU accelerator run's figures: compute and the model's measure, before and after (the page's table)."""
     s = j.get("summary") or {}
-    v = str(s.get("verdict") or j.get("verdict") or "")
+    # (service rc-dec23c, Sid 12-22 23:30) "Cut reached (N% fewer MACs)" / TARGET MISSED in words (verdict_text; verdict is cut_reached /
+    # target_missed), the accuracy before -> after in the headline, and a plain warning past a 5-point drop
+    v = str(s.get("verdict_text") or s.get("verdict") or j.get("verdict") or "")
     out = [f"Verdict: {v or 'no result'}"]
     if s.get("headline"):
         out.append(clip(s["headline"], 300))
+    if s.get("accuracy_warning") and s.get("accuracy_hint"):
+        out.append("Warning: " + clip(s["accuracy_hint"], 300))
     b, a = s.get("before") or {}, s.get("after") or {}
     if any(x is not None for x in (b.get("macs"), a.get("macs"), b.get("accuracy"), a.get("accuracy"))):
         metric = str(s.get("metric") or "accuracy")
