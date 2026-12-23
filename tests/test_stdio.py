@@ -27,7 +27,7 @@ async def test_stdio_server(tmp_path):
         async with Client(params, read_timeout_seconds=60) as c:
             assert c.server_info.name == "sensorforge"
             tools = {t.name for t in (await c.list_tools()).tools}
-            assert len(tools) == 12
+            assert len(tools) == 13 and "optimize_for_npu" in tools
             r = await c.call_tool("check_fit", {"model_path": "model.tflite", "chips": ["nrf54l15"]})
             t = r.content[0].text
             assert not r.is_error and "| nrf54l15 | runs as is |" in t, t
@@ -74,7 +74,7 @@ async def test_stdio_older_protocol_client(tmp_path):
             await send({"jsonrpc": "2.0", "method": "notifications/initialized"})
             await send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
             lst, _ = await until(2)
-            assert len(lst["result"]["tools"]) == 12
+            assert len(lst["result"]["tools"]) == 13
             await send({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
                 "name": "check_fit", "arguments": {"model_path": "model.tflite", "chips": ["nrf54l15"]},
                 "_meta": {"progressToken": "p1"}}})
