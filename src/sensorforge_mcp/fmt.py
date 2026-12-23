@@ -122,7 +122,9 @@ def outcome(j):
     v = str((j.get("summary") or {}).get("verdict") or j.get("verdict") or "")
     if j.get("status") != "done":
         return "other"
-    if j.get("kind") == "npu" and v.startswith("TARGET MISSED"):      # (an NPU run's file with less compute than asked: it ships)
+    # an NPU run that ships a file: the cut reached, or less compute than asked (TARGET MISSED); the service (rc-dec23c) names them
+    # cut_reached / target_missed, an older one PASS / TARGET MISSED. Never "fix the input and run again" for these (review c6 M1)
+    if j.get("kind") == "npu" and (v in ("cut_reached", "target_missed") or v.startswith(("PASS", "TARGET MISSED", "Cut reached"))):
         return "pass"
     if v.startswith("PASS") or v == "runs as is" or (j.get("kind") == "fit" and not v.startswith("FAILED")):
         return "pass"

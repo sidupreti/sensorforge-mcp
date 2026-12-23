@@ -171,3 +171,22 @@ def test_the_service_verdict_words_and_the_accuracy_warning():
     assert "Warning: Accuracy dropped 46.21 points." in t
     j["summary"].update(accuracy_warning=False, accuracy_hint=None)
     assert "Warning:" not in fmt.npu_result(j)
+
+
+
+def test_review_c6_m1_a_finished_npu_run_is_never_sent_back_to_retry():
+    """The service names an NPU run that ships a file cut_reached / target_missed: the next step is download, not 'fix and run again'."""
+    from sensorforge_mcp import fmt
+    for v in ("cut_reached", "target_missed", "PASS", "TARGET MISSED: 38.0% fewer MACs"):
+        j = dict(id="r1", kind="npu", status="done", verdict=v, has_download=True, summary=dict(verdict=v))
+        assert fmt.outcome(j) == "pass", v
+        n = fmt.next_step(j)
+        assert "download(" in n and "again" not in n, (v, n)
+    j = dict(id="r2", kind="npu", status="done", verdict="FAILED: internal error", summary=dict(verdict="FAILED: internal error"))
+    assert fmt.outcome(j) == "failed"
+
+
+def test_review_c6_m2_the_npu_tool_names_nanodet():
+    import inspect
+    from sensorforge_mcp import server
+    assert "NanoDet" in inspect.getsource(server)

@@ -578,7 +578,7 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
     @_tool_errors
     async def optimize_for_npu(
         model_path: Annotated[str, Field(description="The trained model: a float .onnx file with its weights inside the file, or a "
-                                                     ".tflite file. Object detectors: YOLOX-style or YOLOv5-style, one output.")],
+                                                     ".tflite file. Object detectors: YOLOX-, YOLOv5- or NanoDet-style, one output.")],
         data_path: Annotated[str, Field(description="Labelled data, up to 20 GB with the model: a .zip of class folders (train/ and "
                                                     "test/ folders fix the test set); for a detector, a .zip of photos with COCO-style "
                                                     "json annotations (train/ and val/ folders, each with its json and its photos); or "
@@ -891,7 +891,7 @@ def _prompt_text(model_path, chip, data_path):
    plan has it, for the best result): it returns a run id.
 5. wait_for_run(run_id): call it again each time it says still running (quick runs take about 15 minutes for small
    models, up to about 30; thorough ones several hours, up to about 3 hours 45 minutes).
-6. On PASS, download(run_id); on a refusal, tell me which limit to loosen.
+6. On PASS (an NPU run: Cut reached or TARGET MISSED), download(run_id); on a refusal, tell me which limit to loosen.
 Finish with a short table: SRAM, flash and accuracy before and after, the files written, and how to build them in."""
 
 
