@@ -3,10 +3,10 @@
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project uses [semantic versioning](https://semver.org/).
 
-## [0.3.0] - not released
+## [0.3.0] - 2026-12-23
 
-Not released yet: goes out with the service release that adds the NPU accelerator target, after approval. Takes in
-0.2.0 (below), which was never released.
+Released with the service release that adds the NPU accelerator target. Takes in 0.2.0 (below), which was never
+released on its own.
 
 ### Added
 
