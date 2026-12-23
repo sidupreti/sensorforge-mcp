@@ -291,6 +291,16 @@ def macs(x):
     return "–" if x is None else f"{x / 1e9:.2f} G" if x >= 1e9 else f"{x / 1e6:.1f} M"
 
 
+# (service, Sid 12-23) each measure's plain name, as the page's row says it ("Accuracy (COCO AP)"): the service's metric_label, else from its metric
+METRIC_LABELS = (("agreement with the original", "agreement with your model"), ("top-1", "top-1"), ("mask AP", "mask AP"),
+                 ("keypoint AP", "keypoint AP"), ("face AP", "face AP"), ("mIoU", "mIoU"), ("AP@", "COCO AP"))
+
+
+def metric_label(s):
+    m = str(s.get("metric") or "")
+    return s.get("metric_label") or next((w for k, w in METRIC_LABELS if m.startswith(k)), m or None)
+
+
 def npu_result(j, max_notes=4):
     """An NPU accelerator run's figures: compute and the model's measure, before and after (the page's table)."""
     s = j.get("summary") or {}
@@ -307,18 +317,19 @@ def npu_result(j, max_notes=4):
         out.append("Warning: " + clip(s["accuracy_hint"], 300))
     b, a = s.get("before") or {}, s.get("after") or {}
     if any(x is not None for x in (b.get("macs"), a.get("macs"), b.get("accuracy"), a.get("accuracy"))):
-        metric = str(s.get("metric") or "accuracy")
-        # (service, Sid 12-23) what it was measured on in the service's words: "2,000 of your 5,000 test photos (a fixed random sample)"
-        on = s.get("accuracy_samples_words")
-        where = ", ".join(x for x in ["float ONNX", s.get("accuracy_runtime"), on] if x) if on else \
-            ", ".join(x for x in ["float ONNX", s.get("accuracy_runtime"),
-                                  f"{int(s['accuracy_samples']):,} test samples" if s.get("accuracy_samples") else "", s.get("test_split")] if x)
+        # (service, Sid 12-23) the row as the page says it: "Accuracy (COCO AP)", and under the table what was run on what, in the service's
+        # words ("2,000 of your 5,000 test photos (a random sample)"); an older service: its sample count and split
+        label = metric_label(s)
+        on = s.get("accuracy_samples_words") or (f"{int(s['accuracy_samples']):,} test samples" + (f" ({s['test_split']})" if s.get("test_split") else "")
+                                                 if s.get("accuracy_samples") else "")
         d = f"{(a['accuracy'] - b['accuracy']) * 100:+.2f} pts" if b.get("accuracy") is not None and a.get("accuracy") is not None else ""
         rows = [["Compute (multiply-accumulates per inference)", macs(b.get("macs")), macs(a.get("macs")), change(b.get("macs"), a.get("macs"))],
                 ["Weights (parameters)", f"{b['params']:,}" if b.get("params") is not None else "–",
                  f"{a['params']:,}" if a.get("params") is not None else "–", change(b.get("params"), a.get("params"))],
-                [f"{metric[:1].upper() + metric[1:]} ({where})", pct(b.get("accuracy")), pct(a.get("accuracy")), d]]
+                [f"Accuracy ({label})" if label else "Accuracy", pct(b.get("accuracy")), pct(a.get("accuracy")), d]]
         out.append(table(["", "Your model", "After", "Change"], rows))
+        if on:
+            out.append(f"Measured by running the ONNX file on {on}.")
         out.append("Compute is counted from the model's operators, not timed: measure the speed on your accelerator with its own tools.")
     # (the service sends the run's notes in "changes": what the download holds, the color order used, the machine; then any warnings)
     notes = [clip(x, 300) for x in (s.get("changes") or []) + (s.get("download_notes") or []) + (s.get("warnings") or [])]

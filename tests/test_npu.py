@@ -90,7 +90,7 @@ async def test_optimize_for_npu_uploads_in_parts_then_waits_and_downloads(servic
         assert "Status: waiting for a machine" in t or "Status: running" in t, t
         r, t = await call(c, "wait_for_run", {"run_id": rid, "max_wait_s": 30})
         assert not r.is_error and "Verdict: PASS" in t and "Compute (multiply-accumulates per inference)" in t
-        assert "13.34 G" in t and "6.60 G" in t and "-51%" in t and "-1.82 pts" in t and "2,000 test samples" in t
+        assert "13.34 G" in t and "6.60 G" in t and "-51%" in t and "-1.82 pts" in t and "Measured by running the ONNX file on 2,000 test samples" in t
         assert "Color order: BGR." in t and "c7i.4xlarge" in t and f'download("{rid}")' in t
         assert not INTERNALS.search(t), INTERNALS.search(t).group(0)
         r, t = await call(c, "download", {"run_id": rid})
@@ -210,18 +210,26 @@ async def test_sid_1223_the_compute_reduction_by_name(service, tmp_path, npu_pro
         assert r.is_error and len(f.npu_started) == n
 
 
-def test_sid_1223_the_level_words_and_the_test_photos_in_the_services_words():
+def test_sid_1223_the_level_words_and_the_accuracy_row_as_the_page_says_them():
     from sensorforge_mcp import fmt
     assert [fmt.level_words(v) for v in (25, "50", 70.0)] == ["Light (at least 25% fewer multiply-accumulates)",
                                                              "Medium (at least 50% fewer multiply-accumulates)",
                                                              "High (at least 70% fewer multiply-accumulates)"]
     assert fmt.level_words(37.5) == "at least 37.5% fewer multiply-accumulates" and fmt.level_words(None) is None
-    s = dict(verdict="cut_reached", verdict_text="Cut reached (51.1% fewer MACs)", macs_cut_asked=50.0, metric="AP@[.5:.95]",
+    words = "2,000 of your 5,000 test photos (a random sample)"
+    s = dict(verdict="cut_reached", verdict_text="Cut reached (51.1% fewer MACs)", macs_cut_asked=50.0, metric="AP@[.5:.95]", metric_label="COCO AP",
+             headline="Cut reached (51.1% fewer MACs) · Accuracy 33.45% → 27.69% (COCO AP, -5.77 pts).",
              before=dict(macs=3.21e9, accuracy=0.3345), after=dict(macs=1.57e9, accuracy=0.2769), accuracy_runtime="onnxruntime 1.26.0",
              accuracy_samples=2000, test_split="your test set, 2,000 of its 5,000 photos (a fixed random pick: the time budget)",
-             accuracy_samples_words="2,000 of your 5,000 test photos (a fixed random sample)")
+             accuracy_samples_words=words)
     t = fmt.npu_result(dict(kind="npu", status="done", verdict="cut_reached", params=dict(macs_cut=50.0, compute_level="medium"), summary=s))
     assert t.startswith("Verdict: Cut reached (51.1% fewer MACs)\nCompute reduction: Medium (at least 50% fewer multiply-accumulates).\n")
-    assert "(float ONNX, onnxruntime 1.26.0, 2,000 of your 5,000 test photos (a fixed random sample))" in t and "fixed random pick" not in t
-    s.pop("accuracy_samples_words")                 # (an older service: its sample count and split, as before)
-    assert "2,000 test samples, your test set" in fmt.npu_result(dict(kind="npu", status="done", summary=s))
+    assert "| Accuracy (COCO AP) | 33.45% | 27.69% | -5.76 pts |" in t and f"|\nMeasured by running the ONNX file on {words}.\n" in t
+    assert "onnxruntime" not in t and "AP@" not in t and "float ONNX" not in t and "fixed random pick" not in t
+    # an older service (no metric_label, no words): the label from its metric, its sample count and split
+    for k in ("metric_label", "accuracy_samples_words"):
+        s.pop(k)
+    old = fmt.npu_result(dict(kind="npu", status="done", summary=dict(s, metric="top-1 accuracy", test_split="your test set")))
+    assert "| Accuracy (top-1) |" in old and "Measured by running the ONNX file on 2,000 test samples (your test set)." in old
+    assert [fmt.metric_label(dict(metric=m)) for m in ("mask AP@[.5:.95]", "keypoint AP@[.5:.95] (OKS)", "face AP@0.5", "mIoU", "macro F1")] == \
+        ["mask AP", "keypoint AP", "face AP", "mIoU", "macro F1"]
