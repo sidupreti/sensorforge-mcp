@@ -33,6 +33,29 @@ def limits_minutes(me):
     return {k: v for k, v in mins.items() if isinstance(v, (int, float)) and v > 0}
 
 
+# (service, Sid 12-23) the NPU compute reductions by name, the name first and the number after it: light / medium / high for at least
+# 25 / 50 / 70% fewer multiply-accumulates. The tool takes either and sends the number (every service release takes it).
+LEVELS = {"light": 25, "medium": 50, "high": 70}
+
+
+def level_name(pct):
+    """'medium' for 50, else None."""
+    try:
+        return next((k for k, v in LEVELS.items() if v == float(pct)), None)
+    except (TypeError, ValueError):
+        return None
+
+
+def level_words(pct):
+    """'Medium (at least 50% fewer multiply-accumulates)'; a number without a name: 'at least 37% fewer multiply-accumulates'; None: None."""
+    try:
+        pct = float(pct)
+    except (TypeError, ValueError):
+        return None
+    n, w = level_name(pct), f"at least {pct:g}% fewer multiply-accumulates"
+    return f"{n.capitalize()} ({w})" if n else w
+
+
 # how long a run usually takes once it starts
 USUAL = {"fit": "seconds", "lossless": "under a minute", "quick": run_length("quick"), "thorough": run_length("thorough")}
 # an NPU accelerator run (the service's npu_hours: 8 h for Thorough, plus the machine's start): what the page says
@@ -275,6 +298,9 @@ def npu_result(j, max_notes=4):
     # target_missed), the accuracy before -> after in the headline, and a plain warning past a 5-point drop
     v = str(s.get("verdict_text") or s.get("verdict") or j.get("verdict") or "")
     out = [f"Verdict: {v or 'no result'}"]
+    asked = level_words((j.get("params") or {}).get("macs_cut") or s.get("macs_cut_asked"))
+    if asked:                               # (Sid 12-23: the compute reduction asked, by name)
+        out.append(f"Compute reduction: {asked}.")
     if s.get("headline"):
         out.append(clip(s["headline"], 300))
     if s.get("accuracy_warning") and s.get("accuracy_hint"):
@@ -282,9 +308,11 @@ def npu_result(j, max_notes=4):
     b, a = s.get("before") or {}, s.get("after") or {}
     if any(x is not None for x in (b.get("macs"), a.get("macs"), b.get("accuracy"), a.get("accuracy"))):
         metric = str(s.get("metric") or "accuracy")
-        where = ", ".join(x for x in ["float ONNX", s.get("accuracy_runtime"),
-                                       f"{int(s['accuracy_samples']):,} test samples" if s.get("accuracy_samples") else "",
-                                       s.get("test_split")] if x)
+        # (service, Sid 12-23) what it was measured on in the service's words: "2,000 of your 5,000 test photos (a fixed random sample)"
+        on = s.get("accuracy_samples_words")
+        where = ", ".join(x for x in ["float ONNX", s.get("accuracy_runtime"), on] if x) if on else \
+            ", ".join(x for x in ["float ONNX", s.get("accuracy_runtime"),
+                                  f"{int(s['accuracy_samples']):,} test samples" if s.get("accuracy_samples") else "", s.get("test_split")] if x)
         d = f"{(a['accuracy'] - b['accuracy']) * 100:+.2f} pts" if b.get("accuracy") is not None and a.get("accuracy") is not None else ""
         rows = [["Compute (multiply-accumulates per inference)", macs(b.get("macs")), macs(a.get("macs")), change(b.get("macs"), a.get("macs"))],
                 ["Weights (parameters)", f"{b['params']:,}" if b.get("params") is not None else "–",

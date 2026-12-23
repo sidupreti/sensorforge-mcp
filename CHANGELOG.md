@@ -11,7 +11,7 @@ Not released yet: goes out with the service release that adds the NPU accelerato
 ### Added
 
 - `optimize_for_npu`: an NPU accelerator (an M.2 or PCIe module whose compiler takes a float ONNX model) needs less
-  compute: `compute_cut` 25, 50 or 70% fewer multiply-accumulates, `model_type` (classifier or detector),
+  compute: `compute_cut` light, medium or high (at least 25, 50 or 70% fewer multiply-accumulates; the numbers work too), `model_type` (classifier or detector),
   `image_scaling`, `color_order` for detectors, an optional `test_data_path`. The model (a float `.onnx` or a
   `.tflite`) and the data (up to 20 GB together) go straight to the service's storage in parts, with progress; the API
   key is never sent to the storage links. An upload that cannot finish stops its run, so it does not hold one of the

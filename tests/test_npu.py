@@ -47,7 +47,7 @@ async def test_list_chips_points_npu_targets_to_their_tool(service, tmp_path):
     async with client(service, tmp_path) as c:
         r, t = await call(c, "list_chips")
         line = next(l for l in t.splitlines() if l.startswith("- npu-accelerator"))
-        assert "optimize_for_npu" in line and "25, 50, 70" in line and "no memory budget" in line
+        assert "optimize_for_npu" in line and "'light' (25%), 'medium' (50%), 'high' (70%)" in line and "no memory budget" in line
 
 
 @pytest.mark.parametrize("tool,args", [("optimize", {"data_path": "DATA", "chip": "npu-accelerator"}),
@@ -190,3 +190,38 @@ def test_review_c6_m2_the_npu_tool_names_nanodet():
     import inspect
     from sensorforge_mcp import server
     assert "NanoDet" in inspect.getsource(server)
+
+
+async def test_sid_1223_the_compute_reduction_by_name(service, tmp_path, npu_project):
+    """(service, Sid 12-23) light / medium / high for at least 25 / 50 / 70% fewer multiply-accumulates: the tool takes the name or the number,
+    sends the service the number (every release takes it) and says the name first; another word is refused before anything uploads."""
+    f = service.fake
+    async with client(service, tmp_path) as c:
+        r, t = await call(c, "optimize_for_npu", dict(model_path=str(npu_project / "yolox.onnx"), data_path=str(npu_project / "coco.zip"),
+                                                      compute_cut="high", model_type="detector", image_scaling="0..255"))
+        assert not r.is_error, t
+        assert f.npu_started[-1]["macs_cut"] == "70" and "High (at least 70% fewer multiply-accumulates)" in t
+        rid = t.split("Submitted NPU run ")[1].split(":")[0]
+        r, t = await call(c, "wait_for_run", {"run_id": rid, "max_wait_s": 30})
+        assert "Compute reduction: High (at least 70% fewer multiply-accumulates)." in t, t
+        n = len(f.npu_started)
+        r, t = await call(c, "optimize_for_npu", dict(model_path=str(npu_project / "yolox.onnx"), data_path=str(npu_project / "coco.zip"),
+                                                      compute_cut="extreme", model_type="detector", image_scaling="0..255"))
+        assert r.is_error and len(f.npu_started) == n
+
+
+def test_sid_1223_the_level_words_and_the_test_photos_in_the_services_words():
+    from sensorforge_mcp import fmt
+    assert [fmt.level_words(v) for v in (25, "50", 70.0)] == ["Light (at least 25% fewer multiply-accumulates)",
+                                                             "Medium (at least 50% fewer multiply-accumulates)",
+                                                             "High (at least 70% fewer multiply-accumulates)"]
+    assert fmt.level_words(37.5) == "at least 37.5% fewer multiply-accumulates" and fmt.level_words(None) is None
+    s = dict(verdict="cut_reached", verdict_text="Cut reached (51.1% fewer MACs)", macs_cut_asked=50.0, metric="AP@[.5:.95]",
+             before=dict(macs=3.21e9, accuracy=0.3345), after=dict(macs=1.57e9, accuracy=0.2769), accuracy_runtime="onnxruntime 1.26.0",
+             accuracy_samples=2000, test_split="your test set, 2,000 of its 5,000 photos (a fixed random pick: the time budget)",
+             accuracy_samples_words="2,000 of your 5,000 test photos (a fixed random sample)")
+    t = fmt.npu_result(dict(kind="npu", status="done", verdict="cut_reached", params=dict(macs_cut=50.0, compute_level="medium"), summary=s))
+    assert t.startswith("Verdict: Cut reached (51.1% fewer MACs)\nCompute reduction: Medium (at least 50% fewer multiply-accumulates).\n")
+    assert "(float ONNX, onnxruntime 1.26.0, 2,000 of your 5,000 test photos (a fixed random sample))" in t and "fixed random pick" not in t
+    s.pop("accuracy_samples_words")                 # (an older service: its sample count and split, as before)
+    assert "2,000 test samples, your test set" in fmt.npu_result(dict(kind="npu", status="done", summary=s))

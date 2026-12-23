@@ -366,10 +366,11 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         lines = [f"{len(ts)} chips (the model's SRAM / flash budget on each):"]
         for t in ts:
             if t.get("path") == "npu":
-                levels = ", ".join(f"{v:g}" for v in t.get("compute_levels") or []) or "25, 50, 70"
+                lv = [float(v) for v in t.get("compute_levels") or []] or [25.0, 50.0, 70.0]
+                levels = ", ".join(f"'{fmt.level_name(v)}' ({v:g}%)" if fmt.level_name(v) else f"{v:g}%" for v in lv)
                 lines.append(f"- {t['name']} ({t.get('label') or 'NPU accelerator'}): no memory budget; less compute, a float ONNX file "
-                             f"back. Use optimize_for_npu (compute_cut {levels}% fewer multiply-accumulates), not check_fit, lossless "
-                             "or optimize.")
+                             f"back. Use optimize_for_npu (compute_cut {levels}: at least that many fewer multiply-accumulates), not "
+                             "check_fit, lossless or optimize.")
                 continue
             budget = (f"{t['ram_kb']:g} KB SRAM, {t['flash_kb']:g} KB flash" if t.get("ram_kb") and t.get("flash_kb")
                       else "set your own budget")
@@ -583,10 +584,10 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
                                                     "test/ folders fix the test set); for a detector, a .zip of photos with COCO-style "
                                                     "json annotations (train/ and val/ folders, each with its json and its photos); or "
                                                     "an .npz (X, y) of a classifier's inputs.")],
-        compute_cut: Annotated[Literal[25, 50, 70], Field(description="At least this % fewer multiply-accumulates. The result is the "
-                                                                      "most accurate network the service can make with that cut; the "
-                                                                      "accuracy change is reported, whatever it is (no accuracy limit). "
-                                                                      "Unsure: 25 first.")] = 50,
+        compute_cut: Annotated[Literal["light", "medium", "high", 25, 50, 70], Field(
+            description="How much compute to remove: 'light', 'medium' or 'high', at least 25, 50 or 70% fewer multiply-accumulates "
+                        "(the numbers are taken too). The result is the most accurate network the service can make with that cut; the "
+                        "accuracy change is reported, whatever it is (no accuracy limit). Unsure: 'light' first.")] = "medium",
         model_type: Annotated[Literal["auto", "classifier", "detector"], Field(description="What the model is. 'auto' decides from "
                                                                                           "the data: a zip with a COCO json is a "
                                                                                           "detector.")] = "auto",
@@ -603,7 +604,7 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         ctx: Context = None,
     ) -> str:
         """Make a model need less compute on an NPU accelerator (an M.2 or PCIe module whose compiler takes a float ONNX model):
-        pick a compute cut of 25, 50 or 70% fewer multiply-accumulates; get back the most accurate network the
+        pick a compute cut, light, medium or high (at least 25, 50 or 70% fewer multiply-accumulates); get back the most accurate network the
         service can make at that size, as a float ONNX file with the same inputs and outputs as yours, with its accuracy measured
         before and after on your test data. Thorough only; for the best result, plenty of labelled data (1,000+ images per class for
         a classifier, thousands of labelled photos for a detector). Uploads the files straight to the service's storage (this call
@@ -622,9 +623,11 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
             npus = [x["name"] for x in await targets() if x.get("path") == "npu"]
             raise ServiceError(f"{chip} is not an NPU accelerator target"
                                + (f"; use {', '.join(npus)}." if npus else "; this service offers none right now (list_chips)."))
+        cut = float(fmt.LEVELS.get(compute_cut, compute_cut))       # (a name or its number; the service is sent the number)
         levels = [float(v) for v in t.get("compute_levels") or []]
-        if levels and float(compute_cut) not in levels:
-            raise ServiceError(f"compute_cut: {', '.join(f'{v:g}' for v in levels)} on {chip}.")
+        if levels and cut not in levels:
+            raise ServiceError("compute_cut: " + ", ".join(f"'{fmt.level_name(v)}' ({v:g}%)" if fmt.level_name(v) else f"{v:g}"
+                                                          for v in levels) + f" on {chip}.")
         task = NPU_TASK[model_type]
         if color_order != "auto" and task != "detect":
             raise ToolError("Not submitted: color_order goes with model_type='detector' (classifiers take RGB photos).")
@@ -638,7 +641,7 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
         hint = await anyio.to_thread.run_sync(_npu_zip_problem, data, task)
         if hint:
             raise ToolError("Not submitted (no run was used): " + hint)
-        fields = dict(target=chip, effort="thorough", macs_cut=str(int(compute_cut)), task=task, norm=NORM.get(image_scaling),
+        fields = dict(target=chip, effort="thorough", macs_cut=f"{cut:g}", task=task, norm=NORM.get(image_scaling),
                       channel_order=color_order if task == "detect" and color_order != "auto" else None)
         roles = {"model": model, "data": data}
         if test:
@@ -668,7 +671,7 @@ def create_server(service: Service | None = None, runbook: RunBook | None = None
             raise
         secs = time.monotonic() - t0
         return "\n".join([
-            f"Submitted NPU run {rid}: {os.path.basename(model)} on {chip}, at least {int(compute_cut)}% fewer multiply-accumulates"
+            f"Submitted NPU run {rid}: {os.path.basename(model)} on {chip}, {fmt.level_words(cut)}"
             f"{', ' + model_type if model_type != 'auto' else ''}{', images ' + image_scaling if image_scaling != 'auto' else ''}"
             f"{', color order ' + color_order.upper() if fields['channel_order'] else ''}; {total / 2**20:,.1f} MB uploaded in "
             f"{fmt.duration(secs)}.",
